@@ -19,6 +19,7 @@
     "./pytorch-compile",
     "./pytorch-dataloader",
     "./pytorch-ddp",
-    "./pytorch-profiler"
+    "./pytorch-profiler",
+    "./pytorch-tweaks"
   ]
 }
