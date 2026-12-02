@@ -13,10 +13,12 @@ description: >-
   reusing compiled artifacts across jobs or nodes — megacache / Mega-Cache,
   save_cache_artifacts, load_cache_artifacts, cold vs warm compile,
   TORCHINDUCTOR_CACHE_DIR — for profiling a compiled model (kernels are fused and
-  invisible to module hooks), and for measurement hygiene when benchmarking
-  compiled vs eager.
+  invisible to module hooks), for measurement hygiene when benchmarking
+  compiled vs eager, and for the optimizer step outside the compiled model —
+  fused=True, foreach, fused Adam / AdamW / SGD, compiling optimizer.step, LR
+  scheduler recompiles.
 metadata:
-  version: 1.2.0
+  version: 1.3.0
 ---
 
 # torch.compile diagnostics
@@ -165,6 +167,31 @@ ops and is your map back to source. Full procedure in
 Before hand-optimizing a kernel, **A/B the compile mode.** On one workload
 `default` → `max-autotune-no-cudagraphs` made an attention backward 2.13× cheaper
 with no code change at all. [mode-selection.md](references/mode-selection.md).
+
+**The optimizer step is outside the compiled model.** Adam, AdamW and SGD
+default to `foreach`; their faster fused kernel is opt-in:
+
+```python
+optimizer = torch.optim.SGD(model.parameters(), lr=0.1, momentum=0.9, fused=True)
+```
+
+For optimizers without a fused kernel, compile the step
+(`@torch.compile(fullgraph=False) def step(): opt.step()`). Under an LR scheduler,
+make `lr` a tensor and update it in place (`fill_`), or it recompiles on every
+change. Don't compile a fused step.
+
+Confirm which path ran by profiling a few steps and reading the ops under the
+optimizer step:
+
+- **fused**: a single `_fused_<optimizer>` op per parameter group. A lone
+  `_foreach_add_` (the step counter) can appear here too; it does not mean foreach.
+- **foreach**: a run of `_foreach_*` math ops.
+- **compiled**: a compiled-region frame with Triton kernels and no aten optimizer ops.
+- **for-loop**: the same per-tensor ops repeated once per parameter.
+
+Then A/B `optimizer.step()` wall time (CUDA events, median; kernel time misses
+launch gaps). Confirm on full step time; it is usually a small share, so measure
+before tuning.
 
 ---
 
