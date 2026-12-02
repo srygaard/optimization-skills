@@ -156,7 +156,7 @@ the gradient bytes.
 ### F3-FSDP. Unit size replaces bucket size
 
 ```text
-s_u* ~= sqrt(X * t_o * w)          per collective type, as F3 (ddp.md)
+s_u* ~= sqrt(X * t_o * w)          per collective type, as F3 (references/ddp.md)
 blocks per unit = max(1, round(s_u* / block_bytes))
 ```
 

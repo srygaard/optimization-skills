@@ -8,10 +8,10 @@ Working models for the process in `SKILL.md`. For each one:
 
 They hold for any data-parallel strategy: DDP, FSDP, HSDP. A strategy
 enters only through its **collective inventory** (below), which its own
-file gives: `ddp.md` or `fsdp.md`. Formulas that exist for one strategy
+file gives: `references/ddp.md` or `references/fsdp.md`. Formulas that exist for one strategy
 only live in its file: bucket size (F3), tail (F14) and comm hook (F7) in
-`ddp.md`, and unit size, resharding and the sharded working set in
-`fsdp.md`.
+`references/ddp.md`, and unit size, resharding and the sharded working set in
+`references/fsdp.md`.
 
 Inputs come from Job A (the 1-GPU ceiling), Job B (the target multi-node
 shape) or the node and fabric topology. The constants are cluster-specific,
@@ -37,7 +37,7 @@ Examples:
 | FSDP | parameter all-gather | `P * b_p` | every micro-batch | forward |
 | FSDP | the same, again (if resharded after forward) | `P * b_p` | every micro-batch | backward |
 | FSDP | gradient reduce-scatter | `P * b_r` | sync (if sync is skipped on accumulation) | backward |
-| HSDP | all-gather / reduce-scatter in the shard group, replica all-reduce | see `fsdp.md` | | |
+| HSDP | all-gather / reduce-scatter in the shard group, replica all-reduce | see `references/fsdp.md` | | |
 
 ## Symbols
 
@@ -90,7 +90,7 @@ T_step(W)  = T_clean(W) + P_stall * D_stall
   a working `no_sync`.
 * **Diff compute before blaming comm.** When `c_mb` is large, diff kernel
   time per micro-batch by kernel name against the DDP or 1-GPU trace
-  (`fsdp.md`, "`c_mb`"). Hidden comm costs only its overlap slowdown; the rest is
+  (`references/fsdp.md`, "`c_mb`"). Hidden comm costs only its overlap slowdown; the rest is
   compute the strategy changed, which no comm knob fixes.
 * Do not add `slowdown + exposed` into this sum. They are summed kernel time,
   usually several times `sync_cost`, and they explain *why* `sync_cost`
@@ -286,7 +286,7 @@ change strategy when  m_static * P / W_shard + M_work + m_act * L * h * b_min > 
   bytes/param (DDP adds its buckets). ZeRO-1 shards only the optimizer
   state.
 * `M_work` is the strategy's working set: ~0 for DDP; unsharded units,
-  and unsharded gradients when sync is skipped, for FSDP (`fsdp.md`).
+  and unsharded gradients when sync is skipped, for FSDP (`references/fsdp.md`).
 * `m_act` depends on the architecture, precision and kernels. Fit
   `m_static` and `m_act` from Job A's two micro-batch sizes. Once
   activations dominate, sharding saves only the static term.

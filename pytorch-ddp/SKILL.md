@@ -16,7 +16,7 @@ description: >-
   GPUDirect RDMA is suspect, when one slow rank stalls the job, or when
   deciding if a model has outgrown DDP (FSDP/HSDP/ZeRO).
 metadata:
-  version: 3.3.0
+  version: 3.3.1
 ---
 
 # Tuning data-parallel training (DDP, FSDP, HSDP)
@@ -53,10 +53,10 @@ Files:
 * `formulas.md`: the formulas for any data-parallel strategy, with
   inputs, the decision each drives, and caveats. A strategy enters
   through its collective inventory.
-* `ddp.md`: DDP's collectives, its correctness gate (`no_sync` and the
+* `references/ddp.md`: DDP's collectives, its correctness gate (`no_sync` and the
   compile traps), F3 bucket size, F14 tail, F7 comm hook, its knobs, and
   when to leave it.
-* `fsdp.md`: FSDP2 and HSDP: choosing the strategy, the collectives, the
+* `references/fsdp.md`: FSDP2 and HSDP: choosing the strategy, the collectives, the
   correctness gate, what sharding does to the compute, unit size,
   resharding, mixed precision, the working set, the knobs.
 * `scripts/collective_probe.py` (under `torchrun`): Job B's probe. A size
@@ -89,16 +89,16 @@ Files:
 
 ### Step 0. Preflight (no GPU time)
 
-1. **Strategy** by memory (F12; `fsdp.md`, "Choosing the strategy"): DDP
+1. **Strategy** by memory (F12; `references/fsdp.md`, "Choosing the strategy"): DDP
    whenever it fits, since it communicates least and leaves the compute
    alone; else HSDP, else FSDP.
 2. **Correctness guard in code**, from the strategy file: for DDP,
    compile in place on the DDP object (`ddp_model.compile()`, not
    `torch.compile(ddp_model)`), so no helper can strip DDP off and break
-   `no_sync` (`ddp.md`). If the code keeps `torch.compile(DDP(model))`,
+   `no_sync` (`references/ddp.md`). If the code keeps `torch.compile(DDP(model))`,
    assert at train start and after every checkpoint save that `no_sync`
    still resolves to `DistributedDataParallel.no_sync`. For FSDP, build the
-   optimizer after sharding and clip with the sharded API (`fsdp.md`).
+   optimizer after sharding and clip with the sharded API (`references/fsdp.md`).
    With process groups beyond the world one (HSDP, tensor parallel),
    create their communicators at startup, before any in-process NVML
    sampler starts (gate 2).
@@ -132,7 +132,7 @@ and autotune warmup). Run it as 1-GPU arms of Job B's allocation: no
 extra queue wait, and the ceiling comes from the same node as the
 multi-GPU arms. Run it apart only if the scheduler cannot split an
 allocation, and skip it if a 1-GPU benchmark of the same model on the
-same hardware exists. If the model does not fit on one GPU, see `fsdp.md`
+same hardware exists. If the model does not fit on one GPU, see `references/fsdp.md`
 ("Process changes").
 
 | read | feeds |
@@ -162,7 +162,7 @@ Setup:
   stepped once per optimizer step.
 
 Arms, run back to back in one allocation: the strategy file's arms
-(`ddp.md`: `base`, optional `noop`; `fsdp.md`: `base`, a resharding
+(`references/ddp.md`: `base`, optional `noop`; `references/fsdp.md`: `base`, a resharding
 control). For a sharded strategy, add a DDP arm when DDP fits: it is the
 reference that measures `c_mb`.
 
@@ -226,7 +226,7 @@ than the compute window it must hide behind (hidden), or longer
 (exposed)? The regime decides which rows below can pay.
 
 Then go through the decision sheet: the rows below, plus the strategy
-file's rows (`ddp.md`, `fsdp.md`). A default costs no arm.
+file's rows (`references/ddp.md`, `references/fsdp.md`). A default costs no arm.
 
 | decision | formula | change when | default |
 |---|---|---|---|
@@ -322,7 +322,7 @@ or the fabric may be blocking.
 * **Compute diff**: kernel time per micro-batch by kernel name, against
   the DDP or 1-GPU trace. It separates what a strategy changed in the
   compute from what its collectives cost; for a compiled kernel that
-  regressed, compare the generated code (`fsdp.md`).
+  regressed, compare the generated code (`references/fsdp.md`).
 * **Transfer is a goal of its own** (F0). Hidden transfer stays hidden
   only at the current `B_sync` and `b`.
 * **Stragglers**: a step where one rank's host time jumps while every
