@@ -168,30 +168,28 @@ Before hand-optimizing a kernel, **A/B the compile mode.** On one workload
 `default` → `max-autotune-no-cudagraphs` made an attention backward 2.13× cheaper
 with no code change at all. [mode-selection.md](references/mode-selection.md).
 
-**The optimizer step is outside the compiled model.** By default Adam, AdamW and
-SGD run the multi-tensor `foreach` path. They also have a fused kernel, which you
-must opt into (`fused=True`). Fused is fastest, then foreach, then the
-per-tensor for-loop:
+**The optimizer step is outside the compiled model.** Adam, AdamW and SGD
+default to `foreach`; their faster fused kernel is opt-in:
 
 ```python
 optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4, fused=True)
 ```
 
-Without a fused kernel, compile the step instead:
-`@torch.compile(fullgraph=False) def step(): opt.step()`. Under an LR scheduler,
-make each group's `lr` a `torch.tensor(...)`; a float LR recompiles on every
-change until `recompile_limit`, then runs slower than eager foreach. Don't
-compile a `fused=True` step; it gains nothing. Eager foreach rejects a tensor LR.
+Without a fused kernel, compile the step
+(`@torch.compile(fullgraph=False) def step(): opt.step()`). Under an LR scheduler,
+make `lr` a tensor, or it recompiles on every change. Don't compile a fused step.
 
-Check the profile to confirm which path ran:
+Confirm which path ran by profiling a few steps and reading the ops under the
+optimizer step:
 
-- **fused**: `aten::_fused_adamw_` / `aten::_fused_adam_`. An `aten::_foreach_add_`
-  (the step counter) appears here too, so it is not evidence of the foreach path.
-- **foreach**: `aten::_foreach_lerp_`, `_foreach_addcdiv_`, `_foreach_sqrt`.
-- **compiled**: `Torch-Compiled Region` plus `triton_for_fused_*` kernels.
+- **fused**: a single `_fused_<optimizer>` op per parameter group. A lone
+  `_foreach_add_` (the step counter) can appear here too; it does not mean foreach.
+- **foreach**: a run of `_foreach_*` math ops.
+- **compiled**: a compiled-region frame with Triton kernels and no aten optimizer ops.
+- **for-loop**: the same per-tensor ops repeated once per parameter.
 
-Then A/B the step time. It is usually a small share of a training step, so
-measure before tuning it.
+Then A/B `optimizer.step()` wall time (CUDA events, median). Confirm on full step
+time; it is usually a small share, so measure before tuning.
 
 ---
 
