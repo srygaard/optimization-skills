@@ -1,0 +1,24 @@
+{
+  "name": "pytorch-opt-skills",
+  "description": "Skills for speeding up PyTorch training: torch.compile, DataLoader, DDP/FSDP and the profiler",
+  "author": {
+    "name": "Steven Rygaard"
+  },
+  "repository": "https://github.com/srygaard/optimization-skills",
+  "license": "MIT",
+  "keywords": [
+    "pytorch",
+    "performance",
+    "torch-compile",
+    "dataloader",
+    "ddp",
+    "fsdp",
+    "profiler"
+  ],
+  "skills": [
+    "./pytorch-compile",
+    "./pytorch-dataloader",
+    "./pytorch-ddp",
+    "./pytorch-profiler"
+  ]
+}

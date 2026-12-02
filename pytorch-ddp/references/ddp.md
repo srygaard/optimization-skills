@@ -76,7 +76,7 @@ Other rules:
   shapes: `True`, or `None` (automatic) if it reaches `torch.compile`.
   Some launchers turn `None` into `False` (`accelerate launch` does), so
   every new shape recompiles until the recompile limit, then runs eager.
-  Under DDP `True` is fine; under FSDP2 prefer `None` (`fsdp.md`).
+  Under DDP `True` is fine; under FSDP2 prefer `None` (`references/fsdp.md`).
 
 ## Job B arms for DDP
 
@@ -192,9 +192,9 @@ memory rather than speed is what stops you, move on:
 
 * ZeRO-1 shards the optimizer state;
 * FSDP or HSDP shard everything (HSDP shards within a node and replicates
-  across nodes): `fsdp.md`;
+  across nodes): `references/fsdp.md`;
 * tensor or pipeline parallelism.
 
 Sharding is not free even when its communication hides: it can change
-the compute itself (`fsdp.md`). Do not move a model that fits in DDP to
+the compute itself (`references/fsdp.md`). Do not move a model that fits in DDP to
 FSDP for speed.
