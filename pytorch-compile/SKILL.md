@@ -168,22 +168,30 @@ Before hand-optimizing a kernel, **A/B the compile mode.** On one workload
 `default` → `max-autotune-no-cudagraphs` made an attention backward 2.13× cheaper
 with no code change at all. [mode-selection.md](references/mode-selection.md).
 
-**The optimizer step is outside the compiled model.** By default it runs the
-multi-tensor `foreach` path. Adam, AdamW and SGD also have a fused kernel (the
-docs rank them "fused > foreach > for-loop"), but you must opt in:
+**The optimizer step is outside the compiled model.** By default Adam, AdamW and
+SGD run the multi-tensor `foreach` path. They also have a fused kernel, which you
+must opt into (`fused=True`). Fused is fastest, then foreach, then the
+per-tensor for-loop:
 
 ```python
-optimizer = torch.optim.SGD(model.parameters(), lr=0.1, momentum=0.9, fused=True)
 optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4, fused=True)
 ```
 
-The alternative is to compile the step:
-`@torch.compile(fullgraph=False) def fn(): opt.step()`. With an LR scheduler this
-needs `lr=torch.tensor(...)`, or it recompiles on every LR change (guard
-`param_groups[0]['lr'] == ...`). Use a tensor LR only for a compiled step: in
-eager Adam it silently falls back to the for-loop. Pick one path, confirm it ran
-in a profile (`aten::_fused_adamw_` vs `aten::_foreach_*` ops), and A/B the
-optimizer-step time.
+Without a fused kernel, compile the step instead:
+`@torch.compile(fullgraph=False) def step(): opt.step()`. Under an LR scheduler,
+make each group's `lr` a `torch.tensor(...)`; a float LR recompiles on every
+change until `recompile_limit`, then runs slower than eager foreach. Don't
+compile a `fused=True` step; it gains nothing. Eager foreach rejects a tensor LR.
+
+Check the profile to confirm which path ran:
+
+- **fused**: `aten::_fused_adamw_` / `aten::_fused_adam_`. An `aten::_foreach_add_`
+  (the step counter) appears here too, so it is not evidence of the foreach path.
+- **foreach**: `aten::_foreach_lerp_`, `_foreach_addcdiv_`, `_foreach_sqrt`.
+- **compiled**: `Torch-Compiled Region` plus `triton_for_fused_*` kernels.
+
+Then A/B the step time. It is usually a small share of a training step, so
+measure before tuning it.
 
 ---
 
