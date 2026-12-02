@@ -13,10 +13,12 @@ description: >-
   reusing compiled artifacts across jobs or nodes — megacache / Mega-Cache,
   save_cache_artifacts, load_cache_artifacts, cold vs warm compile,
   TORCHINDUCTOR_CACHE_DIR — for profiling a compiled model (kernels are fused and
-  invisible to module hooks), and for measurement hygiene when benchmarking
-  compiled vs eager.
+  invisible to module hooks), for measurement hygiene when benchmarking
+  compiled vs eager, and for the optimizer step outside the compiled model —
+  fused=True, foreach, fused Adam / AdamW / SGD, compiling optimizer.step, LR
+  scheduler recompiles.
 metadata:
-  version: 1.2.0
+  version: 1.3.0
 ---
 
 # torch.compile diagnostics
@@ -165,6 +167,23 @@ ops and is your map back to source. Full procedure in
 Before hand-optimizing a kernel, **A/B the compile mode.** On one workload
 `default` → `max-autotune-no-cudagraphs` made an attention backward 2.13× cheaper
 with no code change at all. [mode-selection.md](references/mode-selection.md).
+
+**The optimizer step is outside the compiled model.** By default it runs the
+multi-tensor `foreach` path. Adam, AdamW and SGD also have a fused kernel (the
+docs rank them "fused > foreach > for-loop"), but you must opt in:
+
+```python
+optimizer = torch.optim.SGD(model.parameters(), lr=0.1, momentum=0.9, fused=True)
+optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4, fused=True)
+```
+
+The alternative is to compile the step:
+`@torch.compile(fullgraph=False) def fn(): opt.step()`. With an LR scheduler this
+needs `lr=torch.tensor(...)`, or it recompiles on every LR change (guard
+`param_groups[0]['lr'] == ...`). Use a tensor LR only for a compiled step: in
+eager Adam it silently falls back to the for-loop. Pick one path, confirm it ran
+in a profile (`aten::_fused_adamw_` vs `aten::_foreach_*` ops), and A/B the
+optimizer-step time.
 
 ---
 
