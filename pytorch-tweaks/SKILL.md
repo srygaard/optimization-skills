@@ -4,8 +4,8 @@ description: >-
   One-line PyTorch settings that speed up training or inference or cut GPU
   memory, each a flag, env var or context manager: TF32, autocast,
   cudnn.benchmark, PYTORCH_ALLOC_CONF allocator options, inference_mode,
-  zero_grad(set_to_none=True), fill_uninitialized_memory. Use when reviewing
-  a script for cheap wins or when one of these settings comes up.
+  fill_uninitialized_memory. Use when reviewing a script for cheap wins or
+  when one of these settings comes up.
 metadata:
   version: 1.0.0
 ---
@@ -87,19 +87,6 @@ decorator: `@torch.inference_mode()`.
 - Its outputs can't enter autograd-recorded computation later, e.g. a frozen
   model's outputs feeding a loss being trained. Use `no_grad` there.
 - It does not call `model.eval()`.
-
-## [Gradients set to None](https://docs.pytorch.org/docs/2.15/generated/torch.optim.Optimizer.zero_grad.html)
-
-```python
-optimizer.zero_grad()  # set_to_none=True is the default
-```
-
-Saves the memory and the fill of zeroed grads: remove `set_to_none=False` and
-manual `p.grad.zero_()` loops.
-- A parameter with no gradient keeps `.grad = None`, and `torch.optim` skips
-  its step instead of stepping with zeros.
-- Code that reads `.grad` (custom clipping, grad-norm logging) must handle
-  `None`.
 
 ## [Deterministic mode without the memory fill](https://docs.pytorch.org/docs/2.15/deterministic.html)
 
