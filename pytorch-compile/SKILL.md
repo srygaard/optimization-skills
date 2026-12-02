@@ -172,12 +172,13 @@ with no code change at all. [mode-selection.md](references/mode-selection.md).
 default to `foreach`; their faster fused kernel is opt-in:
 
 ```python
-optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4, fused=True)
+optimizer = torch.optim.SGD(model.parameters(), lr=0.1, momentum=0.9, fused=True)
 ```
 
-Without a fused kernel, compile the step
+For optimizers without a fused kernel, compile the step
 (`@torch.compile(fullgraph=False) def step(): opt.step()`). Under an LR scheduler,
-make `lr` a tensor, or it recompiles on every change. Don't compile a fused step.
+make `lr` a tensor and update it in place (`fill_`), or it recompiles on every
+change. Don't compile a fused step.
 
 Confirm which path ran by profiling a few steps and reading the ops under the
 optimizer step:
@@ -188,8 +189,9 @@ optimizer step:
 - **compiled**: a compiled-region frame with Triton kernels and no aten optimizer ops.
 - **for-loop**: the same per-tensor ops repeated once per parameter.
 
-Then A/B `optimizer.step()` wall time (CUDA events, median). Confirm on full step
-time; it is usually a small share, so measure before tuning.
+Then A/B `optimizer.step()` wall time (CUDA events, median; kernel time misses
+launch gaps). Confirm on full step time; it is usually a small share, so measure
+before tuning.
 
 ---
 
