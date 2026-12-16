@@ -13,14 +13,18 @@ Stdlib only. Field names differ across PyTorch versions: anything missing prints
 as n/a rather than raising. Always exits 0.
 """
 
+from __future__ import annotations
+
 import argparse
 import gzip
 import io
 import json
-import os
 import re
 import sys
 from collections import defaultdict
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
 
 BOOKKEEPING = {
     "rank", "frame_id", "frame_compile_id", "attempt", "compile_id",
@@ -39,46 +43,45 @@ METRIC_KEYS = [
     "triton_kernel_compile_times_us", "co_name", "frame_key", "is_forward",
 ]
 
+# torch >= 2.14 prefixes each metadata line with a glog header:
+# `V1124 14:11:14.095000 3815663 torch/_dynamo/utils.py:2363] {...}`
+GLOG_PREFIX = re.compile(r"^[VIWEC]\d{4} [\d:.]+ +\d+ \S+\] ")
 
-# --- input -------------------------------------------------------------------
 
-def find_trace_files(target, rank=None):
-    if os.path.isfile(target):
-        return [target]
-    if not os.path.isdir(target):
+def find_trace_files(target: str, rank: int | None = None) -> list[Path]:
+    """The trace file itself, or the chosen rank's files in a TORCH_TRACE dir (rank 0 by default)."""
+    target_path = Path(target)
+    if target_path.is_file():
+        return [target_path]
+    if not target_path.is_dir():
         return []
-    hits = []
-    for name in sorted(os.listdir(target)):
-        if "torch_trace" in name or name.endswith((".log", ".log.gz")):
-            hits.append(os.path.join(target, name))
+    hits = [
+        path
+        for path in sorted(target_path.iterdir())
+        if "torch_trace" in path.name or path.name.endswith((".log", ".log.gz"))
+    ]
     if rank is not None:
-        want = f"rank_{rank}"
-        picked = [h for h in hits if want in os.path.basename(h)]
+        picked = [hit for hit in hits if f"rank_{rank}" in hit.name]
         if picked:
             return picked
-    ranked = [h for h in hits if "rank_0" in os.path.basename(h)]
-    return ranked or hits[:1]
+    rank_zero = [hit for hit in hits if "rank_0" in hit.name]
+    return rank_zero or hits[:1]
 
 
-def read_lines(path):
+def read_lines(path: Path) -> list[str]:
+    """The lines of a file, transparently gunzipping. [] if unreadable."""
     try:
-        with open(path, "rb") as fh:
-            data = fh.read()
+        data = path.read_bytes()
         if data[:2] == b"\x1f\x8b":
             data = gzip.decompress(data)
     except Exception as exc:
         print(f"[warn] could not read {path}: {exc}", file=sys.stderr)
         return []
     stream = io.TextIOWrapper(io.BytesIO(data), encoding="utf-8", errors="replace")
-    return [ln.rstrip("\n") for ln in stream]
+    return [line.rstrip("\n") for line in stream]
 
 
-# torch >= 2.14 prefixes each metadata line with a glog header:
-# `V1124 14:11:14.095000 3815663 torch/_dynamo/utils.py:2363] {...}`
-GLOG_PREFIX = re.compile(r"^[VIWEC]\d{4} [\d:.]+ +\d+ \S+\] ")
-
-
-def parse_meta(line):
+def parse_meta(line: str) -> dict | None:
     """The JSON object on a metadata line (glog prefix optional), else None."""
     text = GLOG_PREFIX.sub("", line, count=1).lstrip()
     if not text.startswith("{"):
@@ -92,190 +95,187 @@ def parse_meta(line):
     return meta
 
 
-def parse_records(lines):
+def parse_records(lines: list[str]) -> Iterator[tuple[dict, str | None]]:
     """Yield (meta, payload_text). A metadata line is a line parsing as a JSON
     object; if it has has_payload, the payload is the indented run that follows."""
-    i, n = 0, len(lines)
-    while i < n:
-        meta = parse_meta(lines[i])
-        i += 1
+    line_idx = 0
+    while line_idx < len(lines):
+        meta = parse_meta(lines[line_idx])
+        line_idx += 1
         if meta is None:
             continue
         payload = None
         if meta.get("has_payload"):
-            buf = []
-            while i < n:
-                nxt = lines[i]
-                if parse_meta(nxt) is not None:
+            payload_lines = []
+            while line_idx < len(lines):
+                line = lines[line_idx]
+                if parse_meta(line) is not None:
                     break
-                if nxt and not (nxt.startswith("\t") or nxt.startswith("    ")):
+                if line and not (line.startswith("\t") or line.startswith("    ")):
                     break
-                buf.append(nxt[1:] if nxt.startswith("\t") else nxt[4:])
-                i += 1
-            payload = "\n".join(buf)
+                payload_lines.append(line[1:] if line.startswith("\t") else line[4:])
+                line_idx += 1
+            payload = "\n".join(payload_lines)
         yield meta, payload
 
 
-def kind_of(meta):
-    for k in meta:
-        if k not in BOOKKEEPING:
-            return k
+def kind_of(meta: dict) -> str | None:
+    """The record's kind: its first key that is not bookkeeping."""
+    for key in meta:
+        if key not in BOOKKEEPING:
+            return key
     return None
 
 
-def compile_id(meta):
-    f, c = meta.get("frame_id"), meta.get("frame_compile_id")
-    if f is None and c is None:
+def compile_id(meta: dict) -> str:
+    frame = meta.get("frame_id")
+    frame_compile = meta.get("frame_compile_id")
+    if frame is None and frame_compile is None:
         return meta.get("compile_id") or "-"
-    return f"{f}/{c}"
+    return f"{frame}/{frame_compile}"
 
 
-# --- accumulation ------------------------------------------------------------
-
-class Trace:
-    def __init__(self):
-        self.records = 0
-        self.metrics = {}                      # compile_id -> dict
-        self.phases = defaultdict(lambda: [0.0, 0])   # name -> [seconds, count]
-        self.open_events = defaultdict(list)
-        self.attempts = 0
-        self.overhead = None
-        self.kernels = {}                      # name -> seconds
-        self.compile_ids = set()
-
-
-def add_chromium(t, ev):
-    try:
-        name = ev.get("name")
-        ph = ev.get("ph")
-        if not name:
-            return
-        if ph == "X" and ev.get("dur") is not None:
-            t.phases[name][0] += float(ev["dur"]) / 1e6
-            t.phases[name][1] += 1
-        elif ph == "B":
-            t.open_events[(name, ev.get("pid"), ev.get("tid"))].append(float(ev["ts"]))
-        elif ph == "E":
-            stack = t.open_events.get((name, ev.get("pid"), ev.get("tid")))
-            if stack:
-                start = stack.pop()
-                t.phases[name][0] += (float(ev["ts"]) - start) / 1e6
-                t.phases[name][1] += 1
-    except Exception:
-        return
-
-
-def ingest(t, paths):
-    for path in paths:
-        for meta, payload in parse_records(read_lines(path)):
-            t.records += 1
-            kind = kind_of(meta)
-            if kind is None:
-                continue
-            cid = compile_id(meta)
-            if meta.get("frame_compile_id") is not None:
-                t.compile_ids.add(cid)
-            if meta.get("attempt"):
-                t.attempts = max(t.attempts, int(meta["attempt"]) + 1)
-
-            if kind in ("compilation_metrics", "bwd_compilation_metrics"):
-                body = _body(meta, kind, payload)
-                if not isinstance(body, dict):
-                    continue
-                row = t.metrics.setdefault(cid, {})
-                for k in METRIC_KEYS:
-                    if k in body and body[k] is not None:
-                        row[k] = body[k]
-                if "structured_logging_overhead_s" in body:
-                    t.overhead = body["structured_logging_overhead_s"]
-                kt = body.get("triton_kernel_compile_times_us")
-                if isinstance(kt, dict):
-                    for name, us in kt.items():
-                        try:
-                            t.kernels[name] = t.kernels.get(name, 0.0) + float(us) / 1e6
-                        except Exception:
-                            continue
-
-            elif kind == "chromium_event":
-                body = _body(meta, kind, payload)
-                if isinstance(body, dict):
-                    add_chromium(t, body)
-                elif isinstance(body, list):
-                    for ev in body:
-                        if isinstance(ev, dict):
-                            add_chromium(t, ev)
-
-
-def _body(meta, kind, payload):
+def record_body(meta: dict, kind: str, payload: str | None) -> Any:
     """Record content. The inline value is usually an empty placeholder ({}) with
     the real content in the payload, so a non-empty inline value wins and an empty
     one falls through."""
-    val = meta.get(kind)
-    if isinstance(val, (dict, list)) and val:
-        return val
+    inline = meta.get(kind)
+    if isinstance(inline, (dict, list)) and inline:
+        return inline
     if payload:
         try:
             return json.loads(payload)
         except Exception:
-            return val if isinstance(val, (dict, list)) else None
-    return val if isinstance(val, (dict, list)) else None
+            return inline if isinstance(inline, (dict, list)) else None
+    return inline if isinstance(inline, (dict, list)) else None
 
 
-def load_tlparse(t, d):
-    path = os.path.join(d, "chromium_events.json")
-    if not os.path.isfile(path):
-        return False
-    try:
-        with open(path) as fh:
-            events = json.load(fh)
-    except Exception:
-        return False
-    t.phases.clear()
-    t.open_events.clear()
-    for ev in events if isinstance(events, list) else []:
-        if isinstance(ev, dict):
-            add_chromium(t, ev)
-    return True
+class Trace:
+    """Everything found in the trace files, tallied."""
+
+    def __init__(self) -> None:
+        self.records = 0
+        self.metrics = {}                                   # compile_id -> dict
+        self.phases = defaultdict(lambda: [0.0, 0])         # name -> [seconds, count]
+        self.open_events = defaultdict(list)
+        self.attempts = 0
+        self.overhead = None
+        self.kernels = {}                                   # name -> seconds
+        self.compile_ids = set()
+
+    def add_chromium(self, event: dict) -> None:
+        try:
+            name = event.get("name")
+            phase = event.get("ph")
+            if not name:
+                return
+            if phase == "X" and event.get("dur") is not None:
+                self.phases[name][0] += float(event["dur"]) / 1e6
+                self.phases[name][1] += 1
+            elif phase == "B":
+                self.open_events[(name, event.get("pid"), event.get("tid"))].append(float(event["ts"]))
+            elif phase == "E":
+                stack = self.open_events.get((name, event.get("pid"), event.get("tid")))
+                if stack:
+                    start = stack.pop()
+                    self.phases[name][0] += (float(event["ts"]) - start) / 1e6
+                    self.phases[name][1] += 1
+        except Exception:
+            return
+
+    def ingest(self, paths: list[Path]) -> None:
+        for path in paths:
+            for meta, payload in parse_records(read_lines(path)):
+                self.records += 1
+                kind = kind_of(meta)
+                if kind is None:
+                    continue
+                cid = compile_id(meta)
+                if meta.get("frame_compile_id") is not None:
+                    self.compile_ids.add(cid)
+                if meta.get("attempt"):
+                    self.attempts = max(self.attempts, int(meta["attempt"]) + 1)
+
+                if kind in ("compilation_metrics", "bwd_compilation_metrics"):
+                    body = record_body(meta, kind, payload)
+                    if not isinstance(body, dict):
+                        continue
+                    row = self.metrics.setdefault(cid, {})
+                    for key in METRIC_KEYS:
+                        if key in body and body[key] is not None:
+                            row[key] = body[key]
+                    if "structured_logging_overhead_s" in body:
+                        self.overhead = body["structured_logging_overhead_s"]
+                    kernel_times = body.get("triton_kernel_compile_times_us")
+                    if isinstance(kernel_times, dict):
+                        for name, micros in kernel_times.items():
+                            try:
+                                self.kernels[name] = self.kernels.get(name, 0.0) + float(micros) / 1e6
+                            except Exception:
+                                continue
+
+                elif kind == "chromium_event":
+                    body = record_body(meta, kind, payload)
+                    if isinstance(body, dict):
+                        self.add_chromium(body)
+                    elif isinstance(body, list):
+                        for event in body:
+                            if isinstance(event, dict):
+                                self.add_chromium(event)
+
+    def load_tlparse(self, tlparse_dir: str) -> bool:
+        """Replace the phases with those in a tlparse output dir; False if it has none."""
+        path = Path(tlparse_dir) / "chromium_events.json"
+        if not path.is_file():
+            return False
+        try:
+            events = json.loads(path.read_text())
+        except Exception:
+            return False
+        self.phases.clear()
+        self.open_events.clear()
+        for event in events if isinstance(events, list) else []:
+            if isinstance(event, dict):
+                self.add_chromium(event)
+        return True
 
 
-# --- output ------------------------------------------------------------------
-
-def fmt(v, nd=1):
-    if v is None:
+def fmt(value: Any, digits: int = 1) -> str:
+    if value is None:
         return "n/a"
-    if isinstance(v, float):
-        return f"{v:.{nd}f}"
-    if isinstance(v, list):
-        return "[" + ", ".join(str(x) for x in v) + "]" if v else "[]"
-    return str(v)
+    if isinstance(value, float):
+        return f"{value:.{digits}f}"
+    if isinstance(value, list):
+        return "[" + ", ".join(str(item) for item in value) + "]" if value else "[]"
+    return str(value)
 
 
-def emit(t, top_kernels, only):
-    print(f"== TORCH_TRACE summary")
+def emit(trace: Trace, top_kernels: int) -> None:
+    print("== TORCH_TRACE summary")
     print(
-        f"   records {t.records:,}   compile ids {len(t.compile_ids)}"
-        f"   attempts {t.attempts or 1}"
-        f"   logging overhead {fmt(t.overhead, 2)} s"
+        f"   records {trace.records:,}   compile ids {len(trace.compile_ids)}"
+        f"   attempts {trace.attempts or 1}"
+        f"   logging overhead {fmt(trace.overhead, 2)} s"
     )
-    if t.overhead:
+    if trace.overhead:
         print("   [note] tracing overhead is real; a traced run is not comparable")
         print("          to an untraced baseline.")
     print()
 
-    # phases
-    rows = sorted(t.phases.items(), key=lambda kv: -kv[1][0])
+    phase_seconds = {name: totals[0] for name, totals in trace.phases.items()}
+    code_gen = phase_seconds.get("code_gen")
+    async_wait = phase_seconds.get("async_compile.wait")
+
+    rows = sorted(trace.phases.items(), key=lambda item: -item[1][0])
     print("== Phases (attribution, NOT a partition -- they overlap and do not sum)")
     if not rows:
         print("  no chromium_event records found (try --tlparse <dir>)")
     else:
         print(f"  {'phase':<46}{'total_s':>10}{'n':>7}")
-        for name, (secs, n) in rows[:14]:
-            print(f"  {name[:46]:<46}{secs:>10.1f}{n:>7}")
-        pmap = {k: v[0] for k, v in t.phases.items()}
-        cg = pmap.get("code_gen")
-        aw = pmap.get("async_compile.wait")
-        if cg and aw and cg > 0:
-            share = 100.0 * aw / cg
+        for name, (secs, count) in rows[:14]:
+            print(f"  {name[:46]:<46}{secs:>10.1f}{count:>7}")
+        if code_gen and async_wait and code_gen > 0:
+            share = 100.0 * async_wait / code_gen
             print(f"  [note] async_compile.wait / code_gen = {share:.0f}%")
             if share >= 80:
                 print("         -> TRITON-KERNEL-COMPILE bound. No Dynamo or Inductor")
@@ -286,22 +286,21 @@ def emit(t, top_kernels, only):
                 print("            see references/compile-time.md sections 3-4.")
     print()
 
-    # graph size / blowup
     print("== Graph size and blowup, per compile id")
     print(f"  {'compile_id':<12}{'fn':<22}{'ops':>8}{'nodes':>8}{'ir':>10}{'blowup':>9}{'inputs':>8}")
     worst_blowup = 0.0
-    for cid, m in sorted(t.metrics.items()):
-        ops = m.get("graph_op_count")
-        ir = m.get("ir_count")
-        blow = f"{ir / ops:.1f}x" if (ops and ir) else "n/a"
+    for cid, metrics in sorted(trace.metrics.items()):
+        ops = metrics.get("graph_op_count")
+        ir = metrics.get("ir_count")
+        blowup = f"{ir / ops:.1f}x" if (ops and ir) else "n/a"
         if ops and ir:
             worst_blowup = max(worst_blowup, ir / ops)
         print(
-            f"  {cid:<12}{str(m.get('co_name', '-'))[:22]:<22}"
-            f"{fmt(ops):>8}{fmt(m.get('graph_node_count')):>8}"
-            f"{fmt(ir):>10}{blow:>9}{fmt(m.get('graph_input_count')):>8}"
+            f"  {cid:<12}{str(metrics.get('co_name', '-'))[:22]:<22}"
+            f"{fmt(ops):>8}{fmt(metrics.get('graph_node_count')):>8}"
+            f"{fmt(ir):>10}{blowup:>9}{fmt(metrics.get('graph_input_count')):>8}"
         )
-    if not t.metrics:
+    if not trace.metrics:
         print("  no compilation_metrics records found")
     if worst_blowup:
         print(f"  [note] blowup = ir_count / graph_op_count; worst {worst_blowup:.1f}x.")
@@ -309,36 +308,34 @@ def emit(t, top_kernels, only):
             print("         Above ~20x is worth attacking when codegen dominates.")
     print()
 
-    # guards
     print("== Guards")
     print(f"  {'compile_id':<12}{'guards':>9}{'shape_env':>11}{'cache_size':>12}{'guarded':>9}")
-    for cid, m in sorted(t.metrics.items()):
+    for cid, metrics in sorted(trace.metrics.items()):
         print(
-            f"  {cid:<12}{fmt(m.get('guard_count')):>9}"
-            f"{fmt(m.get('shape_env_guard_count')):>11}"
-            f"{fmt(m.get('cache_size')):>12}{fmt(m.get('has_guarded_code')):>9}"
+            f"  {cid:<12}{fmt(metrics.get('guard_count')):>9}"
+            f"{fmt(metrics.get('shape_env_guard_count')):>11}"
+            f"{fmt(metrics.get('cache_size')):>12}{fmt(metrics.get('has_guarded_code')):>9}"
         )
     print("  [note] cache_size is that frame's occupied slot count vs the")
     print("         recompile limit (default 8). Exceeding it falls back to eager.")
     print()
 
-    # restarts / failures
     print("== Restarts and failures")
     any_restart = False
-    for cid, m in sorted(t.metrics.items()):
-        rr = m.get("restart_reasons")
-        before = m.get("dynamo_time_before_restart_s")
-        total = m.get("entire_frame_compile_time_s")
-        if rr:
+    for cid, metrics in sorted(trace.metrics.items()):
+        restart_reasons = metrics.get("restart_reasons")
+        before = metrics.get("dynamo_time_before_restart_s")
+        total = metrics.get("entire_frame_compile_time_s")
+        if restart_reasons:
             any_restart = True
-            print(f"  {cid:<12} restart_reasons = {fmt(rr)}")
+            print(f"  {cid:<12} restart_reasons = {fmt(restart_reasons)}")
             if before and total:
                 print(
                     f"  {'':<12} {before:.2f} s of {total:.2f} s discarded"
                     f" ({100.0 * before / total:.0f}%)"
                 )
-        if m.get("fail_type"):
-            print(f"  [warn] {cid} failed: {m['fail_type']}: {str(m.get('fail_reason'))[:70]}")
+        if metrics.get("fail_type"):
+            print(f"  [warn] {cid} failed: {metrics['fail_type']}: {str(metrics.get('fail_reason'))[:70]}")
     if not any_restart:
         print("  none")
     else:
@@ -347,17 +344,16 @@ def emit(t, top_kernels, only):
         print("         (CT-3) -- but identify which float first.")
     print()
 
-    # kernels
-    if t.kernels:
-        total = sum(t.kernels.values())
-        print(f"== Top Triton kernels by compile time ({len(t.kernels)} kernels, {total:.1f} s)")
+    kernels_total = sum(trace.kernels.values())
+    ranked_kernels = sorted(trace.kernels.items(), key=lambda item: -item[1])
+    top_share = ranked_kernels[0][1] / kernels_total if kernels_total else 0.0
+    if trace.kernels:
+        print(f"== Top Triton kernels by compile time ({len(trace.kernels)} kernels, {kernels_total:.1f} s)")
         print(f"  {'s':>9}{'share':>8}  kernel")
-        ranked = sorted(t.kernels.items(), key=lambda kv: -kv[1])
-        for name, secs in ranked[:top_kernels]:
-            print(f"  {secs:>9.1f}{100.0 * secs / total:>7.1f}%  {name[:64]}")
-        top_name, top_s = ranked[0]
-        if total and top_s / total > 0.5:
-            print(f"  [note] one kernel is {100.0 * top_s / total:.1f}% of all Triton")
+        for name, secs in ranked_kernels[:top_kernels]:
+            print(f"  {secs:>9.1f}{100.0 * secs / kernels_total:>7.1f}%  {name[:64]}")
+        if top_share > 0.5:
+            print(f"  [note] one kernel is {100.0 * top_share:.1f}% of all Triton")
             print("         compilation. The aten ops in its fused name are the")
             print("         target -- sort/argsort/topk generate code that grows with")
             print("         length. See references/compile-time.md section 5 (CT-1/CT-2).")
@@ -366,28 +362,25 @@ def emit(t, top_kernels, only):
         print("== Top Triton kernels: no triton_kernel_compile_times_us in this trace")
         print()
 
-    # verdict
+    coordinate_descent = max(
+        (secs for name, secs in phase_seconds.items() if "coordinate_descent" in name),
+        default=0.0,
+    )
     print("== Verdict")
-    pmap = {k: v[0] for k, v in t.phases.items()}
-    cg, aw = pmap.get("code_gen"), pmap.get("async_compile.wait")
-    cdt = max((v for k, v in pmap.items() if "coordinate_descent" in k), default=0.0)
-    if t.kernels and sum(t.kernels.values()):
-        ranked = sorted(t.kernels.items(), key=lambda kv: -kv[1])
-        if ranked[0][1] / sum(t.kernels.values()) > 0.5:
-            print("  One generated kernel dominates compilation. Take that work out")
-            print("  of the model graph and compile it separately (CT-2).")
-            print("  -> references/compile-time.md section 5")
-            return
-    if cg and aw and aw / cg >= 0.8:
+    if top_share > 0.5:
+        print("  One generated kernel dominates compilation. Take that work out")
+        print("  of the model graph and compile it separately (CT-2).")
+        print("  -> references/compile-time.md section 5")
+    elif code_gen and async_wait and async_wait / code_gen >= 0.8:
         print("  Triton-kernel-compile bound. Config flags will not help; generate")
         print("  less code (smaller IR, shorter top shape, CT-1/CT-2).")
         print("  -> references/compile-time.md sections 4-5")
-    elif cdt and cg and cdt > 0.4 * cg:
+    elif coordinate_descent and code_gen and coordinate_descent > 0.4 * code_gen:
         print("  Autotune search is a large share. Try coordinate_descent_tuning=False")
         print("  via list_mode_options + options= (CT-4). It is largely not cached,")
         print("  so it saves on warm runs too.")
         print("  -> references/mode-selection.md section 3")
-    elif any(m.get("restart_reasons") for m in t.metrics.values()):
+    elif any(metrics.get("restart_reasons") for metrics in trace.metrics.values()):
         print("  Dynamo is discarding and redoing work. Start with specialize_float")
         print("  (CT-3) after identifying which float triggers the restart.")
         print("  -> references/compile-time.md section 3")
@@ -401,15 +394,19 @@ def emit(t, top_kernels, only):
         print("  attacking compile time at all.")
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("trace", nargs="+", help="TORCH_TRACE dir, log file, or .gz")
-    ap.add_argument("--tlparse", metavar="DIR", help="prefer this tlparse output dir")
-    ap.add_argument("--rank", type=int, help="pick this rank's trace file")
-    ap.add_argument("--top-kernels", type=int, default=10)
-    ap.add_argument("--compile-id", help="restrict metrics to this compile id")
-    ap.add_argument("--json", action="store_true")
-    args = ap.parse_args()
+def parse_args() -> argparse.Namespace:
+    arg_parser = argparse.ArgumentParser(description=(__doc__ or "").partition("\n")[0])
+    arg_parser.add_argument("trace", nargs="+", help="TORCH_TRACE dir, log file, or .gz")
+    arg_parser.add_argument("--tlparse", metavar="DIR", help="prefer this tlparse output dir")
+    arg_parser.add_argument("--rank", type=int, help="pick this rank's trace file")
+    arg_parser.add_argument("--top-kernels", type=int, default=10)
+    arg_parser.add_argument("--compile-id", help="restrict metrics to this compile id")
+    arg_parser.add_argument("--json", action="store_true")
+    return arg_parser.parse_args()
+
+
+def main() -> int:
+    args = parse_args()
 
     paths = []
     for target in args.trace:
@@ -421,31 +418,42 @@ def main():
         print("No trace files found. Did you set TORCH_TRACE=/abs/dir?")
         return 0
 
-    t = Trace()
-    ingest(t, paths)
-    if args.tlparse and load_tlparse(t, args.tlparse):
-        pass  # tlparse phases replace in-trace ones (already merged across ranks)
+    trace = Trace()
+    trace.ingest(paths)
+    if args.tlparse:
+        trace.load_tlparse(args.tlparse)  # tlparse phases replace in-trace ones (already merged across ranks)
 
     if args.compile_id:
-        t.metrics = {k: v for k, v in t.metrics.items() if k == args.compile_id}
+        trace.metrics = {
+            cid: metrics
+            for cid, metrics in trace.metrics.items()
+            if cid == args.compile_id
+        }
 
     if args.json:
-        print(json.dumps({
-            "records": t.records,
-            "compile_ids": sorted(t.compile_ids),
-            "attempts": t.attempts,
-            "structured_logging_overhead_s": t.overhead,
-            "phases": {k: {"seconds": v[0], "count": v[1]} for k, v in t.phases.items()},
-            "metrics": t.metrics,
-            "triton_kernel_compile_seconds": t.kernels,
-        }, indent=2, default=str))
+        print(json.dumps(
+            {
+                "records": trace.records,
+                "compile_ids": sorted(trace.compile_ids),
+                "attempts": trace.attempts,
+                "structured_logging_overhead_s": trace.overhead,
+                "phases": {
+                    name: {"seconds": totals[0], "count": totals[1]}
+                    for name, totals in trace.phases.items()
+                },
+                "metrics": trace.metrics,
+                "triton_kernel_compile_seconds": trace.kernels,
+            },
+            indent=2,
+            default=str,
+        ))
         return 0
 
-    for p in paths:
-        print(f"   source: {p}")
-    emit(t, args.top_kernels, args.compile_id)
+    for path in paths:
+        print(f"   source: {path}")
+    emit(trace, args.top_kernels)
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    raise SystemExit(main())

@@ -188,10 +188,10 @@ def selftest():
 
         def forward(self, x):
             h = torch.relu(self.a(x))
-            # GB-1 shape: a python-scalar query inside forward
+            # SKB-1 shape: a python-scalar query inside forward
             if torch.cuda.is_available() and torch.cuda.is_bf16_supported():
                 h = h * 1.0
-            # GB-3 shape: data-dependent branch
+            # SKB-3 shape: data-dependent branch
             if (h > 0).any():
                 h = h + 0.001
             n = x.shape[1]
@@ -218,7 +218,7 @@ def selftest():
 
 
 def main():
-    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap = argparse.ArgumentParser(description=(__doc__ or "").partition("\n")[0])
     ap.add_argument("--selftest", action="store_true",
                     help="run a small repro that produces breaks and recompiles")
     args = ap.parse_args()

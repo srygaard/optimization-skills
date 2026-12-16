@@ -10,7 +10,9 @@ description: >-
   autotune, max-autotune, coordinate_descent_tuning, specialize_float, CUDA
   graphs / reduce-overhead, cudagraph_mark_step_begin, allow_in_graph,
   torch.compiler.disable, or "accessing tensor output of CUDAGraphs". Also for
-  reusing compiled artifacts across jobs or nodes — megacache / Mega-Cache,
+  wrapping a third-party / external kernel (e.g. flash-attn) that graph-breaks —
+  torch.library.custom_op, register_fake, register_autograd, opcheck, triton_op —
+  for reusing compiled artifacts across jobs or nodes — megacache / Mega-Cache,
   save_cache_artifacts, load_cache_artifacts, cold vs warm compile,
   TORCHINDUCTOR_CACHE_DIR — for profiling a compiled model (kernels are fused and
   invisible to module hooks), for measurement hygiene when benchmarking
@@ -18,7 +20,7 @@ description: >-
   fused=True, foreach, fused Adam / AdamW / SGD, compiling optimizer.step, LR
   scheduler recompiles.
 metadata:
-  version: 1.3.0
+  version: 2.0.0
 ---
 
 # torch.compile diagnostics
@@ -90,18 +92,14 @@ TORCH_LOGS="graph_breaks" ... 2> run.err && python3 scripts/log_triage.py run.er
 grep -c 'Graph break in user code at' run.err
 ```
 
-Reason strings you will actually see, each mapping to a fix pattern:
-`torch.* op returned non-Tensor bool` → GB-1 · `Dynamic shape operator`
-(`aten.nonzero.default`) → GB-2 · `Data-dependent branching` → GB-3 ·
-`call_id with args (NestedUserFunctionVariable(),)` → GB-4 ·
-`Attempted to inline function marked as skipped` → GB-5 (usually correct as-is) ·
-`assert_size_stride` on an extern op → GB-7.
+`log_triage.py` names the fix (SKB-N) for each break it recognizes. The
+[catalogue](references/graph-breaks.md#3-the-catalogue) maps every reason string
+and torch ID to its fix.
 
-**Break count is a bad target.** A break at a boundary where the code was already
-running eagerly costs approximately nothing — measured, removing the *trace
-attempt* made throughput slightly better. Rank breaks by what they fragment: one
-inside the repeated block is worth ten at an already-eager library boundary.
-Details in [graph-breaks.md](references/graph-breaks.md).
+**Break count is a bad target.** Rank breaks by what they fragment: one inside the
+repeated block is worth ten at an already-eager library boundary, and an external
+kernel there becomes a custom op with no break at all (SKB-7).
+[graph-breaks.md](references/graph-breaks.md) §4.
 
 ---
 
@@ -247,12 +245,16 @@ larger one. Re-measure on yours.
 two import torch and run inside your training process.
 
 ```bash
-python3 scripts/log_triage.py run.err            # breaks by reason, recompiles by guard,
-                                                 # limit hits, burst timing, a verdict
+python3 scripts/log_triage.py run.err            # breaks by torch ID or reason, each with its
+                                                 # fix; recompiles by guard, limit hits, bursts
+python3 scripts/log_triage.py run.err --json     # the same as JSON; --by-site ranks break sites
 python3 scripts/trace_summary.py /trace/dir      # phase table, IR blowup, guards, restarts,
                                                  # top Triton kernels, a verdict
 python3 scripts/compile_watch.py --selftest      # imports torch; also a known-good fixture
 ```
+
+`log_triage.py` reads TORCH_LOGS output from torch 2.6 to 2.15; older logs are not
+supported.
 
 `compile_watch.py` also exposes `CompileWatch()` for in-process **per-step**
 compile-phase deltas — cumulative totals stop being informative by the sixth

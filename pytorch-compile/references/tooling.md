@@ -70,13 +70,16 @@ torch._inductor.config.triton.cudagraphs
 torch._inductor.list_mode_options(mode)            # expand a preset -> options=
 
 # shaping the compile
-torch.compiler.disable                     # opaque eager boundary   -> GB-4/GB-5
-torch.compiler.allow_in_graph              # opaque but IN graph     -> GB-7
-torch.library.custom_op, .register_fake    # ditto, properly         -> GB-7
+torch.compiler.disable                     # opaque eager boundary   -> SKB-4/SKB-5
+torch.compiler.allow_in_graph              # Dynamo only; AOT/Inductor still trace inside
+torch.library.custom_op, .register_fake    # opaque to the whole stack -> SKB-7
+  .register_autograd                       # backward must be traceable: wrap it as an op too
+torch.library.triton_op, .wrap_triton      # Triton kernels Inductor can see into
+torch.library.opcheck(op, args)            # checks the registration, not the numerics
 torch.compiler.cudagraph_mark_step_begin   #                         -> RC-6
 torch.compiler.set_stance, .is_compiling
 torch._dynamo.mark_dynamic, .maybe_mark_dynamic, .mark_static
-torch.cond                                 # last resort for GB-3
+torch.cond                                 # last resort for SKB-3
 module.compile(...)                        # in place, the default   -> SKILL.md §6, CT-5
 
 # caching                                   -> compile-time.md §7
