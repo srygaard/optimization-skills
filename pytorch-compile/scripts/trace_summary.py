@@ -183,61 +183,69 @@ class Trace:
         except Exception:
             return
 
-    def ingest(self, paths: list[Path]) -> None:
-        for path in paths:
-            for meta, payload in parse_records(read_lines(path)):
-                self.records += 1
-                kind = kind_of(meta)
-                if kind is None:
-                    continue
-                cid = compile_id(meta)
-                if meta.get("frame_compile_id") is not None:
-                    self.compile_ids.add(cid)
-                if meta.get("attempt"):
-                    self.attempts = max(self.attempts, int(meta["attempt"]) + 1)
+    def add_metrics(self, cid: str, body: Any) -> None:
+        if not isinstance(body, dict):
+            return
+        row = self.metrics.setdefault(cid, {})
+        for key in METRIC_KEYS:
+            if key in body and body[key] is not None:
+                row[key] = body[key]
+        if "structured_logging_overhead_s" in body:
+            self.overhead = body["structured_logging_overhead_s"]
+        kernel_times = body.get("triton_kernel_compile_times_us")
+        if not isinstance(kernel_times, dict):
+            return
+        for name, micros in kernel_times.items():
+            try:
+                seconds = float(micros) / 1e6
+            except (TypeError, ValueError):
+                continue
+            self.kernels[name] = self.kernels.get(name, 0.0) + seconds
 
-                if kind in ("compilation_metrics", "bwd_compilation_metrics"):
-                    body = record_body(meta, kind, payload)
-                    if not isinstance(body, dict):
-                        continue
-                    row = self.metrics.setdefault(cid, {})
-                    for key in METRIC_KEYS:
-                        if key in body and body[key] is not None:
-                            row[key] = body[key]
-                    if "structured_logging_overhead_s" in body:
-                        self.overhead = body["structured_logging_overhead_s"]
-                    kernel_times = body.get("triton_kernel_compile_times_us")
-                    if isinstance(kernel_times, dict):
-                        for name, micros in kernel_times.items():
-                            try:
-                                self.kernels[name] = self.kernels.get(name, 0.0) + float(micros) / 1e6
-                            except Exception:
-                                continue
+    def ingest(self, path: Path) -> None:
+        for meta, payload in parse_records(read_lines(path)):
+            self.records += 1
+            kind = kind_of(meta)
+            if kind is None:
+                continue
+            cid = compile_id(meta)
+            if meta.get("frame_compile_id") is not None:
+                self.compile_ids.add(cid)
+            if meta.get("attempt"):
+                self.attempts = max(self.attempts, int(meta["attempt"]) + 1)
 
-                elif kind == "chromium_event":
-                    body = record_body(meta, kind, payload)
-                    if isinstance(body, dict):
-                        self.add_chromium(body)
-                    elif isinstance(body, list):
-                        for event in body:
-                            if isinstance(event, dict):
-                                self.add_chromium(event)
+            if kind in ("compilation_metrics", "bwd_compilation_metrics"):
+                self.add_metrics(cid, record_body(meta, kind, payload))
+            elif kind == "chromium_event":
+                body = record_body(meta, kind, payload)
+                events = body if isinstance(body, list) else [body]
+                for event in events:
+                    if isinstance(event, dict):
+                        self.add_chromium(event)
 
-    def load_tlparse(self, tlparse_dir: str) -> bool:
-        """Replace the phases with those in a tlparse output dir; False if it has none."""
-        path = Path(tlparse_dir) / "chromium_events.json"
-        if not path.is_file():
-            return False
-        try:
-            events = json.loads(path.read_text())
-        except Exception:
-            return False
+    def replace_phases(self, events: list[dict]) -> None:
         self.phases.clear()
         self.open_events.clear()
-        for event in events if isinstance(events, list) else []:
-            if isinstance(event, dict):
-                self.add_chromium(event)
-        return True
+        for event in events:
+            self.add_chromium(event)
+
+
+def read_tlparse_events(tlparse_dir: str) -> list[dict]:
+    """The chromium events in a tlparse output dir. Raises ValueError naming the problem."""
+    path = Path(tlparse_dir) / "chromium_events.json"
+    try:
+        events = json.loads(path.read_text())
+    except (OSError, ValueError) as error:
+        raise ValueError(f"cannot read {path}: {error}") from error
+    if isinstance(events, dict):
+        events = events.get("traceEvents")                    # Chrome trace object form
+    if not isinstance(events, list):
+        raise ValueError(f"{path} holds no list of events")
+    return [
+        event
+        for event in events
+        if isinstance(event, dict)
+    ]
 
 
 def fmt(value: Any, digits: int = 1) -> str:
@@ -400,7 +408,6 @@ def parse_args() -> argparse.Namespace:
     arg_parser.add_argument("--tlparse", metavar="DIR", help="prefer this tlparse output dir")
     arg_parser.add_argument("--rank", type=int, help="pick this rank's trace file")
     arg_parser.add_argument("--top-kernels", type=int, default=10)
-    arg_parser.add_argument("--compile-id", help="restrict metrics to this compile id")
     arg_parser.add_argument("--json", action="store_true")
     return arg_parser.parse_args()
 
@@ -419,16 +426,14 @@ def main() -> int:
         return 0
 
     trace = Trace()
-    trace.ingest(paths)
+    for path in paths:
+        trace.ingest(path)
+    # tlparse phases replace in-trace ones (already merged across ranks)
     if args.tlparse:
-        trace.load_tlparse(args.tlparse)  # tlparse phases replace in-trace ones (already merged across ranks)
-
-    if args.compile_id:
-        trace.metrics = {
-            cid: metrics
-            for cid, metrics in trace.metrics.items()
-            if cid == args.compile_id
-        }
+        try:
+            trace.replace_phases(read_tlparse_events(args.tlparse))
+        except ValueError as error:
+            print(f"[warn] {error}; using the trace's own phases", file=sys.stderr)
 
     if args.json:
         print(json.dumps(

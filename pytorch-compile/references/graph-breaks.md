@@ -84,12 +84,11 @@ A good fix removes the targeted lines **and no others**. Two traps:
 
 **Not every break is worth removing, and break count is a bad target.**
 
-A break at a boundary where the code was *already running eagerly* costs
-approximately nothing. Measured on one workload: replacing 11 messy
-library-internal breaks with 1 clean break at the call site made throughput
-slightly **better** (84.4–84.7 vs 90.7–99.3 ms/step) — because Dynamo's repeated
-failed attempt to trace into the library was pure wasted overhead. The work
-itself ran eagerly either way.
+A break where the code already runs eagerly costs about nothing; Dynamo failing
+to trace past it, again on every call, can cost more than the break. Measured on
+one workload: collapsing 11 library-internal breaks into 1 at the call site made
+a 90.7 ms step about 7% faster, and in three matched pairs one such break,
+present or absent, stayed within run-to-run variance.
 
 Rank breaks by what they fragment, not by how many there are:
 

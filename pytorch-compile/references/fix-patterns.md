@@ -149,9 +149,7 @@ def build(self, idx_a, idx_b):
 **Verify.** The N messy library-internal breaks collapse to exactly 1, at your
 call site, with reason `Attempted to inline function marked as skipped`.
 
-**Cost.** Measured: **none, and slightly negative** — throughput *improved*. The
-wrapper was running eagerly either way; Dynamo's failed trace attempt on every
-call was pure overhead. See SKB-5.
+**Cost.** Measured: none; throughput slightly improved ([graph-breaks.md §4](graph-breaks.md#4-decide-whether-to-fix)).
 
 ---
 
@@ -162,20 +160,11 @@ call was pure overhead. See SKB-5.
 ``Skip calling `torch.compiler.disable()`d function`` at a helper you disabled.
 
 One expected break at one known call site, resuming immediately after, is a fine
-outcome. A break at a boundary where the code was already running eagerly costs
-approximately nothing.
+outcome when the code there already ran eagerly. Measurements and how to rank
+breaks: [graph-breaks.md §4](graph-breaks.md#4-decide-whether-to-fix).
 
-**Measured:** the presence or absence of one such break did not move steady-state
-throughput beyond run-to-run variance in three matched pairs. Removing the *trace
-attempt* was slightly faster than leaving Dynamo to fail at it repeatedly.
-
-**Decide by measurement, not by break count.** A log with 16 breaks that all sit
-at one already-eager library boundary is healthier than a log with 3 breaks
-splitting your transformer block into 4 fragments.
-
-**Corollary — the deliberate non-fix.** When the break is an upstream limitation
-rather than your bug, consider leaving the workaround *off* so a future PyTorch
-release fixes it for you. Only after measuring that the break is free.
+If the break comes from a PyTorch limitation rather than your code and measured
+free, leave it without a workaround: a later PyTorch release may remove it.
 
 ---
 
@@ -376,7 +365,8 @@ latency; do not rewrite your input pipeline solely to remove a burst you pay onc
 **Error.**
 ```
 RuntimeError: Error: accessing tensor output of CUDAGraphs that has been
-overwritten by a subsequent run.
+overwritten by a subsequent run. ... clone the tensor outside of torch.compile()
+or call torch.compiler.cudagraph_mark_step_begin() before each model invocation.
 ```
 
 **Mechanism.** CUDA graphs reuse output buffers across replays. Anything you keep
@@ -459,9 +449,14 @@ Dynamo frame-compile time that was traced and thrown away. Also shrank `ir_count
 an embedding scale) makes this free. A per-step value (a sampled timestep) makes
 it a bad trade.
 
+**Runtime.** Step time −2.1% to −3.9%, the larger cut at the larger size. Peak
+memory unchanged.
+
 **Do not over-generalize this one.** It bought −18% and −34% compile at one
-problem size and **exactly zero** at a larger one, where the cost had moved into
-Triton kernel compilation, which no Dynamo flag reaches.
+problem size and **exactly zero** at a 2.1× larger one: `async_compile.wait` as a
+share of `code_gen` went from 33% to 91%, so the cost had moved into Triton kernel
+compilation, which no Dynamo or Inductor flag reaches. Re-measure at the size you
+actually run; a projection from a smaller shape is not evidence.
 
 ---
 
