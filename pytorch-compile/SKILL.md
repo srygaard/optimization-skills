@@ -10,7 +10,9 @@ description: >-
   autotune, max-autotune, coordinate_descent_tuning, specialize_float, CUDA
   graphs / reduce-overhead, cudagraph_mark_step_begin, allow_in_graph,
   torch.compiler.disable, or "accessing tensor output of CUDAGraphs". Also for
-  reusing compiled artifacts across jobs or nodes — megacache / Mega-Cache,
+  wrapping a third-party / external kernel (e.g. flash-attn) that graph-breaks —
+  torch.library.custom_op, register_fake, register_autograd, opcheck, triton_op —
+  for reusing compiled artifacts across jobs or nodes — megacache / Mega-Cache,
   save_cache_artifacts, load_cache_artifacts, cold vs warm compile,
   TORCHINDUCTOR_CACHE_DIR — for profiling a compiled model (kernels are fused and
   invisible to module hooks), for measurement hygiene when benchmarking
@@ -18,7 +20,7 @@ description: >-
   fused=True, foreach, fused Adam / AdamW / SGD, compiling optimizer.step, LR
   scheduler recompiles.
 metadata:
-  version: 1.3.0
+  version: 2.0.0
 ---
 
 # torch.compile diagnostics
@@ -90,18 +92,20 @@ TORCH_LOGS="graph_breaks" ... 2> run.err && python3 scripts/log_triage.py run.er
 grep -c 'Graph break in user code at' run.err
 ```
 
-Reason strings you will actually see, each mapping to a fix pattern:
-`torch.* op returned non-Tensor bool` → GB-1 · `Dynamic shape operator`
-(`aten.nonzero.default`) → GB-2 · `Data-dependent branching` → GB-3 ·
-`call_id with args (NestedUserFunctionVariable(),)` → GB-4 ·
-`Attempted to inline function marked as skipped` → GB-5 (usually correct as-is) ·
-`assert_size_stride` on an extern op → GB-7.
+| reason string | fix |
+|---|---|
+| `torch.* op returned non-Tensor bool` | SKB-1 |
+| `Dynamic shape operator` (`aten.nonzero.default`) | SKB-2 |
+| `Data-dependent branching` | SKB-3 |
+| `call_id with args (NestedUserFunctionVariable(),)` | SKB-4 |
+| `Attempted to inline function marked as skipped`, ``Skip calling `torch.compiler.disable()`d function`` | SKB-5, usually correct as-is |
+| `no traceable __call__`, or a traceback ending in a third-party kernel | SKB-7, wrap it as a custom op |
+| `assert_size_stride` on an extern op | SKB-7, fix the fake kernel |
 
-**Break count is a bad target.** A break at a boundary where the code was already
-running eagerly costs approximately nothing — measured, removing the *trace
-attempt* made throughput slightly better. Rank breaks by what they fragment: one
-inside the repeated block is worth ten at an already-eager library boundary.
-Details in [graph-breaks.md](references/graph-breaks.md).
+**Break count is a bad target.** Rank breaks by what they fragment: one inside the
+repeated block is worth ten at an already-eager library boundary, and an external
+kernel there becomes a custom op with no break at all (SKB-7).
+[graph-breaks.md](references/graph-breaks.md) §4.
 
 ---
 

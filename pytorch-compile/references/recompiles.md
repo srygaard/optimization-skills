@@ -65,7 +65,7 @@ Do not chase it as a guard failure. You will find nothing, because
 | `tensor 'X' rank mismatch. expected A, actual B` | rank varies with batch *contents*. Rank is always specialized | [RC-2](fix-patterns.md#rc-2--emit-a-constant-rank) |
 | `tensor '...._buffers['name'] ' size mismatch at index 0` | a lazily grown / re-registered internal buffer read inside the graph | [RC-3](fix-patterns.md#rc-3--pre-warm-lazily-grown-internal-buffers) |
 | `<obj>.<attr> == N` | a **Python int** reaching the frame, guarded by value | [RC-4](fix-patterns.md#rc-4--quantize-python-ints-that-cross-the-compile-boundary) |
-| `___check_obj_id(...)`, closure identity | a fresh object or closure constructed per call | [GB-4](fix-patterns.md#gb-4--give-callables-a-stable-identity-or-stop-tracing-into-the-caller) |
+| `___check_obj_id(...)`, closure identity | a fresh object or closure constructed per call | [SKB-4](fix-patterns.md#skb-4--give-callables-a-stable-identity-or-stop-tracing-into-the-caller) |
 | `tensor 'X' dtype mismatch` | mixed-precision path taken conditionally | make the cast unconditional |
 | `tensor 'X' requires_grad mismatch` | eval/train or frozen-parameter switch | expected at the switch; ignore if once |
 

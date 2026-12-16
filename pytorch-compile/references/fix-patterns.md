@@ -9,7 +9,7 @@ Snippets are minimal and generic. Adapt names; the shape of the fix is the point
 
 ## Graph breaks
 
-### GB-1 — Hoist constant capability/config queries out of `forward`
+### SKB-1 — Hoist constant capability/config queries out of `forward`
 
 **Symptom.** `Graph Break Reason: torch.* op returned non-Tensor bool call_function <name>`,
 often at many call sites at once.
@@ -41,7 +41,7 @@ or version query: `torch.cuda.get_device_capability`, `torch.cuda.is_available`,
 
 ---
 
-### GB-2 — Replace boolean-mask scatter with a dense mask + `torch.where`
+### SKB-2 — Replace boolean-mask scatter with a dense mask + `torch.where`
 
 **Symptom.** `Graph Break Reason: Dynamic shape operator` naming `aten.nonzero.default`.
 
@@ -69,7 +69,7 @@ large.
 
 ---
 
-### GB-3 — Delete data-dependent branches that only skip compute
+### SKB-3 — Delete data-dependent branches that only skip compute
 
 **Symptom.** `Graph Break Reason: Data-dependent branching`, with Dynamo's own
 hint: *"this graph break is fundamental — it is unlikely that Dynamo will ever
@@ -102,7 +102,7 @@ unsafe, reach for `torch.cond`. Do that second, not first.
 
 ---
 
-### GB-4 — Give callables a stable identity, or stop tracing into the caller
+### SKB-4 — Give callables a stable identity, or stop tracing into the caller
 
 **Symptom.** `Graph Break Reason: call_id with args (NestedUserFunctionVariable(),)`
 inside `inspect.py`, reached from a library function you called.
@@ -151,11 +151,11 @@ call site, with reason `Attempted to inline function marked as skipped`.
 
 **Cost.** Measured: **none, and slightly negative** — throughput *improved*. The
 wrapper was running eagerly either way; Dynamo's failed trace attempt on every
-call was pure overhead. See GB-5.
+call was pure overhead. See SKB-5.
 
 ---
 
-### GB-5 — Accept the break
+### SKB-5 — Accept the break
 
 **Symptom.** `Attempted to inline function marked as skipped`, plus
 *"Dynamo developers have intentionally marked that the function…"*.
@@ -178,7 +178,7 @@ release fixes it for you. Only after measuring that the break is free.
 
 ---
 
-### GB-6 — Hoist host–device syncs out of per-block code
+### SKB-6 — Hoist host–device syncs out of per-block code
 
 **Symptom.** Kernel time looks fine; wall clock does not. Long blocking gaps in a
 profile at `.item()`, `.cpu()`, `.tolist()`, `bool(tensor)`, or `nonzero`.
@@ -195,37 +195,86 @@ logging interval, never per block.
 
 ---
 
-### GB-7 — Keep an opaque kernel *in* the graph
+### SKB-7 — Wrap an external kernel as a custom op (opaque *and* in-graph)
 
-**Symptom.** A hand-written or vendor kernel graph-breaks once per call site,
-fragmenting the surrounding pack/cast/`where` glue into eager code.
+**Symptom.** A third-party kernel (a flash-attn build, a vendor C extension) breaks
+the graph at every call site, often with `call to a callable object with no
+traceable __call__` and a traceback ending inside the library. The pack/cast/`where`
+glue around it falls back to eager. Or: `assert_size_stride` on an extern op.
 
-**Mechanism.** Dynamo cannot trace the kernel's internals, so it breaks around
-the whole region. But you do not need it traced — you need it *opaque and
-in-graph*, so everything around it still compiles.
+**Mechanism.** You do not need the kernel traced, only kept in the graph as a black
+box so everything around it still compiles. Only a custom op is opaque to the whole
+stack:
+
+| | Dynamo | AOTAutograd + Inductor |
+|---|---|---|
+| no decorator | traces inside | traces inside |
+| `torch.compiler.allow_in_graph` | opaque | **traces inside** |
+| `torch.library.custom_op` | opaque | opaque |
+
+The `allow_in_graph` docs say: if you are *"trying to black-box a Python function
+throughout all tracing, do not use this API. Instead, please create a custom operator"*.
 
 ```python
-torch.compiler.allow_in_graph(my_kernel)          # simplest
+import torch
+from torch import Tensor
 
-# or, properly, with a fake/meta implementation
-@torch.library.custom_op("mylib::my_kernel", mutates_args=())
-def my_kernel(q: torch.Tensor, k: torch.Tensor) -> torch.Tensor: ...
+@torch.library.custom_op("mylib::ext_attn_fwd", mutates_args=())   # type hints are required
+def ext_attn_fwd(q: Tensor, k: Tensor, v: Tensor, cu_seqlens: Tensor, max_seqlen: int) -> tuple[Tensor, Tensor]:
+    return extlib.attn_fwd(q, k, v, cu_seqlens, max_seqlen)          # fresh tensors only, never an input or a view
 
-@my_kernel.register_fake
-def _(q, k):
-    return q.new_empty(q.shape)      # sizes AND strides must match reality
+@ext_attn_fwd.register_fake                                          # metadata only, never reads data
+def _(q, k, v, *_):
+    out = q.new_empty(q.shape[:2] + v.shape[-1:])                    # shape, dtype AND strides must match the real op
+    lse = q.new_empty((q.shape[1], q.shape[0]), dtype=torch.float32)
+    return out, lse
+
+# Training: the backward must be traceable, so the library's backward gets its own op.
+@torch.library.custom_op("mylib::ext_attn_bwd", mutates_args=())
+def ext_attn_bwd(dout: Tensor, out: Tensor, lse: Tensor, q: Tensor, k: Tensor, v: Tensor,
+                 cu_seqlens: Tensor, max_seqlen: int) -> tuple[Tensor, Tensor, Tensor]:
+    return extlib.attn_bwd(dout.contiguous(), out, lse, q, k, v, cu_seqlens, max_seqlen)  # grad strides are undefined
+
+@ext_attn_bwd.register_fake
+def _(dout, out, lse, q, k, v, *_):
+    return q.new_empty(q.shape), k.new_empty(k.shape), v.new_empty(v.shape)  # contiguous, like the real grads
+
+def setup_context(ctx, inputs, output):
+    ctx.save_for_backward(*output, *inputs[:4])
+    ctx.max_seqlen = inputs[4]
+
+def backward(ctx, dout, dlse):
+    dq, dk, dv = ext_attn_bwd(dout, *ctx.saved_tensors, ctx.max_seqlen)
+    return dq, dk, dv, None, None                                    # None for non-differentiable inputs
+
+ext_attn_fwd.register_autograd(backward, setup_context=setup_context)
+
+for args in sample_inputs:                                           # several devices, dtypes, edge shapes, requires_grad
+    torch.library.opcheck(ext_attn_fwd, args)
+# opcheck ext_attn_bwd too, on non-contiguous q/k/v: the forward's opcheck never runs the backward's fake
 ```
 
-**Precondition, and the common failure.** The fake/meta kernel's declared sizes
-**and strides** must match what the real kernel returns. A widely-shipped kernel
-was found declaring a non-transposed layout for a value the real kernel returns
-transposed; in-graph tracing aborted with `assert_size_stride`. A wrong fake
-kernel is a real, frequent bug — when tracing fails on an extern op, suspect the
-meta implementation before your own code.
+- **Do not call the library directly in `backward`.** The forward stays opaque but
+  compile then traces into the backward, and fails with `BackendCompilerFailed`. The docs
+  say: *"If you need a non-traceable backward, you can make it a separate custom_op"*.
+- Inputs and outputs must be tensors, scalars or lists of them. For Python objects
+  (a mask object, a config), use `@torch.compiler.disable` (SKB-4 step 2), which costs one break.
+- When the implementation is Triton kernels, use `torch.library.triton_op` with
+  `wrap_triton` instead, so Inductor can optimize inside it.
+- Python-int arguments such as `max_seqlen` are guarded by value. If they vary per
+  batch, see RC-4.
+- If tracing fails with `assert_size_stride`, suspect the fake kernel before your own code.
+  One widely shipped kernel declared a non-transposed layout for an output it returns transposed.
 
-**Payoff, measured on one workload.** Restructuring so that *only* the extern
-call was opaque, with the surrounding glue compiled in, took a per-block break
-worth 236 ms/step down to 65.1 ms/step — 3.6×.
+**Verify.** `opcheck` passes. The targeted breaks are gone (`grep -c`), and
+`fullgraph=True` compiles. Outputs and grads match a direct eager library call
+(`torch.testing.assert_close`). `opcheck` checks registration, not numerics.
+
+**Payoff, measured on one workload.** Keeping only the extern call opaque, with the
+glue compiled in, took a per-block break worth 236 ms/step down to 65.1 ms/step (3.6×).
+
+*Checked against the torch 2.15 `torch.library` and `allow_in_graph` docs, and run
+on CPU (torch 2.14.1) with a scipy stand-in kernel, 2026-12-16.*
 
 ---
 

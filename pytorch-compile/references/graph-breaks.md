@@ -18,6 +18,11 @@ python3 scripts/log_triage.py run.err
 Output is on **stderr**. `TORCH_LOGS=recompiles` alone shows **zero** breaks even
 when there are dozens — they are separate log channels.
 
+Newer torch tags each break with a stable ID, `GB4818` in its docs URL
+(`…/gb/gb4818.html`). `log_triage.py` groups breaks and picks fixes by that ID,
+and falls back to the reason text on torch 2.6. torch's `GBnnnn` IDs name the
+cause; this skill's `SKB-N` IDs name the fix in [fix-patterns.md](fix-patterns.md).
+
 In-process, when you cannot set environment variables:
 
 ```python
@@ -63,14 +68,15 @@ A good fix removes the targeted lines **and no others**. Two traps:
 
 | reason text in the log | mechanism | fix |
 |---|---|---|
-| `torch.* op returned non-Tensor bool call_function <name>` | device/capability query returning a Python scalar inside `forward` | [GB-1](fix-patterns.md#gb-1--hoist-constant-capabilityconfig-queries-out-of-forward) |
-| `Dynamic shape operator` on `aten.nonzero.default` | boolean-mask fancy-index **scatter** — lowers to `nonzero` regardless of the values | [GB-2](fix-patterns.md#gb-2--replace-boolean-mask-scatter-with-a-dense-mask--torchwhere) |
-| `Data-dependent branching` (+ the *"fundamental … use `torch.cond`"* hint) | `if some_tensor.any():` | [GB-3](fix-patterns.md#gb-3--delete-data-dependent-branches-that-only-skip-compute) |
-| `call_id with args (NestedUserFunctionVariable(),)` in `inspect.py` | a library calls `inspect.signature`/`id()` on a fresh nested closure | [GB-4](fix-patterns.md#gb-4--give-callables-a-stable-identity-or-stop-tracing-into-the-caller) |
-| `hasattr UserDefinedClassVariable __get__` in `inspect.py` | the same reflection, now tripping on a `functools.partial`'s *type* | GB-4, step 2 |
-| `Attempted to inline function marked as skipped` | `@torch.compiler.disable`, or Dynamo's skip list | [GB-5](fix-patterns.md#gb-5--accept-the-break) — usually correct |
-| long blocking gaps at `.item()` / `.cpu()` / `bool(t)` | host–device sync draining the queued stream | [GB-6](fix-patterns.md#gb-6--hoist-hostdevice-syncs-out-of-per-block-code) |
-| `assert_size_stride` while tracing an extern op | the op's fake/meta kernel disagrees with the real kernel | [GB-7](fix-patterns.md#gb-7--keep-an-opaque-kernel-in-the-graph) |
+| `torch.* op returned non-Tensor bool call_function <name>` | device/capability query returning a Python scalar inside `forward` | [SKB-1](fix-patterns.md#skb-1--hoist-constant-capabilityconfig-queries-out-of-forward) |
+| `Dynamic shape operator` on `aten.nonzero.default` | boolean-mask fancy-index **scatter** — lowers to `nonzero` regardless of the values | [SKB-2](fix-patterns.md#skb-2--replace-boolean-mask-scatter-with-a-dense-mask--torchwhere) |
+| `Data-dependent branching` (+ the *"fundamental … use `torch.cond`"* hint) | `if some_tensor.any():` | [SKB-3](fix-patterns.md#skb-3--delete-data-dependent-branches-that-only-skip-compute) |
+| `call_id with args (NestedUserFunctionVariable(),)` in `inspect.py` | a library calls `inspect.signature`/`id()` on a fresh nested closure | [SKB-4](fix-patterns.md#skb-4--give-callables-a-stable-identity-or-stop-tracing-into-the-caller) |
+| `hasattr UserDefinedClassVariable __get__` in `inspect.py` | the same reflection, now tripping on a `functools.partial`'s *type* | SKB-4, step 2 |
+| `Attempted to inline function marked as skipped` | `@torch.compiler.disable`, or Dynamo's skip list | [SKB-5](fix-patterns.md#skb-5--accept-the-break) — usually correct |
+| long blocking gaps at `.item()` / `.cpu()` / `bool(t)` | host–device sync draining the queued stream | [SKB-6](fix-patterns.md#skb-6--hoist-hostdevice-syncs-out-of-per-block-code) |
+| `call to a callable object with no traceable __call__`, or a traceback ending inside a third-party package | an external kernel or C extension Dynamo cannot trace | [SKB-7](fix-patterns.md#skb-7--wrap-an-external-kernel-as-a-custom-op-opaque-and-in-graph) |
+| `assert_size_stride` while tracing an extern op | the op's fake/meta kernel disagrees with the real kernel | [SKB-7](fix-patterns.md#skb-7--wrap-an-external-kernel-as-a-custom-op-opaque-and-in-graph) |
 
 ---
 
@@ -95,30 +101,19 @@ Rank breaks by what they fragment, not by how many there are:
    `@torch.compiler.disable`d helper) — free. Accept.
 4. **Before the first real op or after the last** — free.
 
-A log with 16 breaks all at one already-eager library boundary is healthier than
-a log with 3 breaks splitting a transformer block into 4 fragments.
-
 ---
 
-## 5. Converting a messy break into a clean one
+## 5. Choosing the boundary
 
-When the break is inside library reflection, chasing "which callable shape does
-the library tolerate" is diminishing returns — each fix just moves the failure to
-the next `inspect` call. Put the boundary where you want it instead:
+When Dynamo cannot trace a callee, choose where the boundary goes instead of
+chasing the next failure inside it:
 
-```python
-@torch.compiler.disable
-def build_the_thing(...):     # Dynamo never looks inside
-    return library_fn(...)
-```
-
-Dynamo breaks cleanly at the call site and resumes immediately after. N confusing
-breaks become 1 expected one.
-
-**The deliberate non-fix.** When the break is an upstream limitation, consider
-leaving the workaround off so a future PyTorch release removes it for you — but
-only after measuring that the break is free. That bet was taken on one workload
-and cost nothing measurable.
+- **Tensors in and out** (an external kernel): custom op, no break at all, glue
+  stays compiled — [SKB-7](fix-patterns.md#skb-7--wrap-an-external-kernel-as-a-custom-op-opaque-and-in-graph).
+  The one to use inside the repeated block.
+- **Python objects in or out** (library reflection, a mask builder):
+  `@torch.compiler.disable`, N messy breaks become 1 clean one — SKB-4 step 2.
+- **Upstream limitation, measured free**: leave it — [SKB-5](fix-patterns.md#skb-5--accept-the-break).
 
 ---
 
