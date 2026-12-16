@@ -22,8 +22,10 @@ import json
 import logging
 import re
 import sys
-from collections import defaultdict
+import zlib
+from collections import Counter, defaultdict
 from collections.abc import Iterator
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -77,8 +79,8 @@ def read_lines(path: Path) -> list[str]:
         data = path.read_bytes()
         if data[:2] == b"\x1f\x8b":
             data = gzip.decompress(data)
-    except Exception:
-        logger.exception(f"could not read {path}")
+    except (OSError, EOFError, zlib.error) as error:  # unreadable, permissions, bad or truncated gzip
+        logger.warning(f"could not read {path}: {error}")
         return []
     stream = io.TextIOWrapper(io.BytesIO(data), encoding="utf-8", errors="replace")
     return [line.rstrip("\n") for line in stream]
@@ -90,12 +92,9 @@ def parse_meta(line: str) -> dict | None:
     if not text.startswith("{"):
         return None
     try:
-        meta = json.loads(text)
-    except ValueError:
+        return json.loads(text)                # starts with "{", so a dict when it parses
+    except (ValueError, RecursionError):  # not JSON, or too deeply nested
         return None
-    if not isinstance(meta, dict):
-        return None
-    return meta
 
 
 def parse_records(lines: list[str]) -> Iterator[tuple[dict, str | None]]:
@@ -114,7 +113,7 @@ def parse_records(lines: list[str]) -> Iterator[tuple[dict, str | None]]:
                 line = lines[line_idx]
                 if parse_meta(line) is not None:
                     break
-                if line and not (line.startswith("\t") or line.startswith("    ")):
+                if line and not line.startswith(("\t", "    ")):
                     break
                 payload_lines.append(line[1:] if line.startswith("\t") else line[4:])
                 line_idx += 1
@@ -138,20 +137,24 @@ def compile_id(meta: dict) -> str:
     return f"{frame}/{frame_compile}"
 
 
-def record_body(meta: dict, kind: str, payload: str | None) -> Any:
-    """Record content. The inline value is usually an empty placeholder ({}) with
-    the real content in the payload, so a non-empty inline value wins and an empty
-    one falls through."""
-    inline = meta.get(kind)
-    if isinstance(inline, (dict, list)) and inline:
-        return inline
-    if payload:
-        try:
-            return json.loads(payload)
-        except Exception:
-            logger.exception(f"unparseable {kind} payload; using the inline value")
-            return inline if isinstance(inline, (dict, list)) else None
-    return inline if isinstance(inline, (dict, list)) else None
+@dataclass
+class Problem:
+    """One kind of bad input, counted so it is reported once."""
+
+    first_error: str
+    count: int = 0
+
+
+@dataclass
+class PhaseTotal:
+    """Time and event count for one chromium phase name."""
+
+    seconds: float = 0.0
+    count: int = 0
+
+    def add(self, seconds: float) -> None:
+        self.seconds += seconds
+        self.count += 1
 
 
 class Trace:
@@ -159,13 +162,33 @@ class Trace:
 
     def __init__(self) -> None:
         self.records = 0
-        self.metrics = {}                                   # compile_id -> dict
-        self.phases = defaultdict(lambda: [0.0, 0])         # name -> [seconds, count]
+        self.metrics = defaultdict(dict)                    # compile_id -> dict
+        self.phases = defaultdict(PhaseTotal)               # name -> PhaseTotal
         self.open_events = defaultdict(list)
         self.attempts = 0
         self.overhead = None
-        self.kernels = {}                                   # name -> seconds
+        self.kernels = Counter()                            # name -> seconds
         self.compile_ids = set()
+        self.problems = {}                                  # message -> Problem
+
+    def note_problem(self, message: str, error: Exception) -> None:
+        """Counted, then reported once by main, so bad input cannot flood stderr."""
+        problem = self.problems.setdefault(message, Problem(f"{type(error).__name__}: {error}"))
+        problem.count += 1
+
+    def record_body(self, meta: dict, kind: str, payload: str | None) -> Any:
+        """Record content. The inline value is usually an empty placeholder ({}) with
+        the real content in the payload, so a non-empty inline value wins and an empty
+        one falls through."""
+        inline = meta.get(kind)
+        if isinstance(inline, (dict, list)) and inline:
+            return inline
+        if payload:
+            try:
+                return json.loads(payload)
+            except (ValueError, RecursionError) as error:  # bad or too deeply nested JSON
+                self.note_problem(f"skipped unparseable {kind} payload", error)
+        return inline if isinstance(inline, (dict, list)) else None
 
     def add_chromium(self, event: dict) -> None:
         try:
@@ -174,23 +197,23 @@ class Trace:
             if not name:
                 return
             if phase == "X" and event.get("dur") is not None:
-                self.phases[name][0] += float(event["dur"]) / 1e6
-                self.phases[name][1] += 1
+                seconds = float(event["dur"]) / 1e6  # before indexing, so a bad dur adds no empty phase
+                self.phases[name].add(seconds)
             elif phase == "B":
                 self.open_events[(name, event.get("pid"), event.get("tid"))].append(float(event["ts"]))
             elif phase == "E":
+                end = float(event["ts"])          # before the pop, so a bad end keeps its begin
                 stack = self.open_events.get((name, event.get("pid"), event.get("tid")))
                 if stack:
                     start = stack.pop()
-                    self.phases[name][0] += (float(event["ts"]) - start) / 1e6
-                    self.phases[name][1] += 1
-        except Exception:
-            logger.exception(f"skipped malformed chromium event {event.get('name')!r}")
+                    self.phases[name].add((end - start) / 1e6)
+        except (KeyError, TypeError, ValueError, OverflowError) as error:  # missing, bad or unhashable fields
+            self.note_problem("skipped malformed chromium event", error)
 
     def add_metrics(self, cid: str, body: Any) -> None:
         if not isinstance(body, dict):
             return
-        row = self.metrics.setdefault(cid, {})
+        row = self.metrics[cid]
         for key in METRIC_KEYS:
             if key in body and body[key] is not None:
                 row[key] = body[key]
@@ -204,7 +227,7 @@ class Trace:
                 seconds = float(micros) / 1e6
             except (TypeError, ValueError, OverflowError):
                 continue
-            self.kernels[name] = self.kernels.get(name, 0.0) + seconds
+            self.kernels[name] += seconds
 
     def ingest(self, path: Path) -> None:
         warned_attempt = False
@@ -219,15 +242,15 @@ class Trace:
             if meta.get("attempt"):
                 try:
                     self.attempts = max(self.attempts, int(meta["attempt"]) + 1)
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):  # OverflowError: JSON Infinity
                     if not warned_attempt:
                         logger.warning(f"non-integer attempt {meta['attempt']!r} in {path}; skipped")
                         warned_attempt = True
 
             if kind in ("compilation_metrics", "bwd_compilation_metrics"):
-                self.add_metrics(cid, record_body(meta, kind, payload))
+                self.add_metrics(cid, self.record_body(meta, kind, payload))
             elif kind == "chromium_event":
-                body = record_body(meta, kind, payload)
+                body = self.record_body(meta, kind, payload)
                 events = body if isinstance(body, list) else [body]
                 for event in events:
                     if isinstance(event, dict):
@@ -245,7 +268,7 @@ def read_tlparse_events(tlparse_dir: str) -> list[dict]:
     path = Path(tlparse_dir) / "chromium_events.json"
     try:
         events = json.loads(path.read_text())
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, RecursionError) as error:
         raise ValueError(f"cannot read {path}: {error}") from error
     if isinstance(events, dict):
         events = events.get("traceEvents")                    # Chrome trace object form
@@ -264,7 +287,7 @@ def fmt(value: Any, digits: int = 1) -> str:
     if isinstance(value, float):
         return f"{value:.{digits}f}"
     if isinstance(value, list):
-        return "[" + ", ".join(str(item) for item in value) + "]" if value else "[]"
+        return "[" + ", ".join(str(item) for item in value) + "]"
     return str(value)
 
 
@@ -280,22 +303,21 @@ def emit(trace: Trace, top_kernels: int) -> None:
         print("          to an untraced baseline.")
     print()
 
-    phase_seconds = {name: totals[0] for name, totals in trace.phases.items()}
-    code_gen = phase_seconds.get("code_gen")
-    async_wait = phase_seconds.get("async_compile.wait")
+    code_gen = trace.phases.get("code_gen", PhaseTotal()).seconds
+    async_wait = trace.phases.get("async_compile.wait", PhaseTotal()).seconds
+    wait_share = async_wait / code_gen if code_gen > 0 else 0.0
 
-    rows = sorted(trace.phases.items(), key=lambda item: -item[1][0])
+    rows = sorted(trace.phases.items(), key=lambda item: -item[1].seconds)
     print("== Phases (attribution, NOT a partition -- they overlap and do not sum)")
     if not rows:
         print("  no chromium_event records found (try --tlparse <dir>)")
     else:
         print(f"  {'phase':<46}{'total_s':>10}{'n':>7}")
-        for name, (secs, count) in rows[:14]:
-            print(f"  {name[:46]:<46}{secs:>10.1f}{count:>7}")
-        if code_gen and async_wait and code_gen > 0:
-            share = 100.0 * async_wait / code_gen
-            print(f"  [note] async_compile.wait / code_gen = {share:.0f}%")
-            if share >= 80:
+        for name, total in rows[:14]:
+            print(f"  {name[:46]:<46}{total.seconds:>10.1f}{total.count:>7}")
+        if wait_share:
+            print(f"  [note] async_compile.wait / code_gen = {100.0 * wait_share:.0f}%")
+            if wait_share >= 0.8:
                 print("         -> TRITON-KERNEL-COMPILE bound. No Dynamo or Inductor")
                 print("            config flag reaches this, and more compile workers")
                 print("            will not help. Find the kernel (below).")
@@ -310,9 +332,9 @@ def emit(trace: Trace, top_kernels: int) -> None:
     for cid, metrics in sorted(trace.metrics.items()):
         ops = metrics.get("graph_op_count")
         ir = metrics.get("ir_count")
-        blowup = f"{ir / ops:.1f}x" if (ops and ir) else "n/a"
-        if ops and ir:
-            worst_blowup = max(worst_blowup, ir / ops)
+        ratio = ir / ops if (ops and ir) else None
+        blowup = f"{ratio:.1f}x" if ratio else "n/a"
+        worst_blowup = max(worst_blowup, ratio or 0.0)
         print(
             f"  {cid:<12}{str(metrics.get('co_name', '-'))[:22]:<22}"
             f"{fmt(ops):>8}{fmt(metrics.get('graph_node_count')):>8}"
@@ -363,7 +385,7 @@ def emit(trace: Trace, top_kernels: int) -> None:
     print()
 
     kernels_total = sum(trace.kernels.values())
-    ranked_kernels = sorted(trace.kernels.items(), key=lambda item: -item[1])
+    ranked_kernels = trace.kernels.most_common()
     top_share = ranked_kernels[0][1] / kernels_total if kernels_total else 0.0
     if trace.kernels:
         print(f"== Top Triton kernels by compile time ({len(trace.kernels)} kernels, {kernels_total:.1f} s)")
@@ -381,7 +403,7 @@ def emit(trace: Trace, top_kernels: int) -> None:
         print()
 
     coordinate_descent = max(
-        (secs for name, secs in phase_seconds.items() if "coordinate_descent" in name),
+        (total.seconds for name, total in trace.phases.items() if "coordinate_descent" in name),
         default=0.0,
     )
     print("== Verdict")
@@ -389,7 +411,7 @@ def emit(trace: Trace, top_kernels: int) -> None:
         print("  One generated kernel dominates compilation. Take that work out")
         print("  of the model graph and compile it separately (CT-2).")
         print("  -> references/compile-time.md section 5")
-    elif code_gen and async_wait and async_wait / code_gen >= 0.8:
+    elif wait_share >= 0.8:
         print("  Triton-kernel-compile bound. Config flags will not help; generate")
         print("  less code (smaller IR, shorter top shape, CT-1/CT-2).")
         print("  -> references/compile-time.md sections 4-5")
@@ -398,7 +420,7 @@ def emit(trace: Trace, top_kernels: int) -> None:
         print("  via list_mode_options + options= (CT-4). It is largely not cached,")
         print("  so it saves on warm runs too.")
         print("  -> references/mode-selection.md section 3")
-    elif any(metrics.get("restart_reasons") for metrics in trace.metrics.values()):
+    elif any_restart:
         print("  Dynamo is discarding and redoing work. Start with specialize_float")
         print("  (CT-3) after identifying which float triggers the restart.")
         print("  -> references/compile-time.md section 3")
@@ -445,6 +467,8 @@ def main() -> int:
             trace.replace_phases(read_tlparse_events(args.tlparse))
         except ValueError as error:
             logger.warning(f"{error}; using the trace's own phases")
+    for message, problem in trace.problems.items():
+        logger.warning(f"{message} ({problem.count}x; first: {problem.first_error})")
 
     if args.json:
         print(json.dumps(
@@ -454,8 +478,8 @@ def main() -> int:
                 "attempts": trace.attempts,
                 "structured_logging_overhead_s": trace.overhead,
                 "phases": {
-                    name: {"seconds": totals[0], "count": totals[1]}
-                    for name, totals in trace.phases.items()
+                    name: {"seconds": total.seconds, "count": total.count}
+                    for name, total in trace.phases.items()
                 },
                 "metrics": trace.metrics,
                 "triton_kernel_compile_seconds": trace.kernels,

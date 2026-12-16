@@ -136,9 +136,8 @@ Graph Break Reason: hasattr UserDefinedClassVariable __get__
 ```
 
 …now failing in `_signature_from_callable` → `_signature_is_builtin` →
-`ismethoddescriptor` → `hasattr(type(obj), "__get__")`. The library's reflection
-is not traceable for *any* callable shape there. In a minimal repro torch 2.10
-broke on the partial and 2.14 and 2.15 traced it, so try step 1 and recount.
+`ismethoddescriptor` → `hasattr(type(obj), "__get__")`. In a minimal repro torch
+2.10 broke on the partial and 2.14 and 2.15 traced it, so try step 1 and recount.
 
 ```python
 # step 2 — make the whole wrapper an opaque eager boundary

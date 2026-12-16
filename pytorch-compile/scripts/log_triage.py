@@ -69,7 +69,8 @@ FIX_HINTS = [
     Hint(r"nonzero|Dynamic shape operator", "SKB-2 (dense mask + torch.where)", ("GB0036", "GB0037")),
     Hint(r"Data-dependent (branching|jump)", "SKB-3 (delete the compute-skipping branch)", ("GB0035", "GB0170")),
     Hint(r"NestedUserFunctionVariable|call_id", "SKB-4 (stable callable identity)", ("GB0141", "GB0176", "GB0191")),
-    Hint(r"UserDefinedClassVariable,? __get__", "SKB-4 step 2 (@torch.compiler.disable)"),  # GB0150 is any hasattr
+    # GB0150 is any hasattr: torch 2.6 names __get__ in the reason, 2.10+ in the debug context
+    Hint(r"UserDefinedClassVariable(\(.*?\))?,? __get__", "SKB-4 step 2 (@torch.compiler.disable)"),
     Hint(
         r"marked as skipped|disable\(\)`?d function|disable\(\) wrapped function",
         "SKB-5 (usually correct as-is)",
@@ -151,8 +152,8 @@ def read_lines(path: Path) -> list[str]:
             data = path.read_bytes()
         if data[:2] == b"\x1f\x8b":
             data = gzip.decompress(data)
-    except (OSError, EOFError, zlib.error):  # unreadable, permissions, bad or truncated gzip
-        logger.exception(f"could not read {path}")
+    except (OSError, EOFError, zlib.error) as error:  # unreadable, permissions, bad or truncated gzip
+        logger.warning(f"could not read {path}: {error}")
         return []
     return data.decode("utf-8", errors="replace").splitlines()
 
@@ -164,7 +165,7 @@ class GraphBreak:
     site: str             # "model.py:42"
     gb_id: str | None     # torch's graph-break ID, "GB4818"; None before torch 2.10
     reason: str
-    detail: str = ""      # the record's Explanation and Hint lines (torch 2.10+), for picking a fix
+    context: str = ""     # torch's "Developer debug context" (2.10+): the cause, never advice
 
     @property
     def key(self) -> str:
@@ -195,16 +196,16 @@ def text_reason(record: list[str], anchor_end: int) -> str | None:
 def parse_break(record: list[str], anchor: re.Match[str]) -> GraphBreak:
     """The GraphBreak in a record: its anchor line and the lines up to the next break."""
     id_match = RE_BREAK_GB_ID.search("\n".join(record))
-    detail_lines = [
+    context_lines = [
         message(line)
         for line in record[1:]
-        if message(line).startswith(("Explanation:", "Hint:"))
+        if message(line).startswith("Developer debug context:")
     ]
     return GraphBreak(
         site=f"{Path(anchor.group(1)).name}:{anchor.group(2)}",
         gb_id=f"GB{id_match.group(1)}" if id_match else None,
         reason=text_reason(record, anchor.end()) or "(reason not captured)",
-        detail=" ".join(detail_lines),
+        context=" ".join(context_lines),
     )
 
 
@@ -217,6 +218,7 @@ class Report:
         self.breaks = Counter()          # GraphBreak.key -> count
         self.break_sites = defaultdict(set)
         self.break_examples = {}         # GraphBreak.key -> its first GraphBreak
+        self.break_hints = defaultdict(list)  # GraphBreak.key -> fixes matched by any of its breaks
 
         self.guards = Counter()          # normalized guard -> count
         self.guard_examples = {}
@@ -249,6 +251,10 @@ class Report:
         if gb.site:
             self.break_sites[gb.key].add(gb.site)
         self.break_examples.setdefault(gb.key, gb)
+        # per break, not per group: one ID (GB0150, any hasattr) can hold breaks with different fixes
+        hint = find_hint(FIX_HINTS, f"{gb.reason} {gb.context}", gb.gb_id)
+        if hint and hint not in self.break_hints[gb.key]:
+            self.break_hints[gb.key].append(hint)
 
     def add_guard(self, guard: str) -> None:
         # numbers out, so one guard failing on many values or object ids is one row
@@ -441,9 +447,9 @@ def emit(report: Report, show_breaks: bool, show_recompiles: bool, by_site: bool
             label = norm_reason(example.reason)
             gb_id = f" {example.gb_id}" if example.gb_id else ""
             print(f"  {count:5d}  {label[:66]:<66}  {shown}{gb_id}")
-            hint = find_hint(FIX_HINTS, f"{example.reason} {example.detail}", example.gb_id)
-            if hint and hint not in hints:
-                hints.append(hint)
+            for hint in report.break_hints.get(key, []):
+                if hint not in hints:
+                    hints.append(hint)
         for hint in hints:
             print(f"  -> references/fix-patterns.md {hint}")
         if by_site:

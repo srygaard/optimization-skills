@@ -19,7 +19,8 @@ Output is on **stderr**. `TORCH_LOGS=recompiles` alone shows **zero** breaks eve
 when there are dozens — they are separate log channels.
 
 From torch 2.10, most breaks carry a stable ID in their docs URL (`…/gb/gb4818.html`).
-`log_triage.py` groups breaks and picks fixes by that ID, else by the reason text.
+`log_triage.py` groups breaks by that ID and picks each break's fix by its ID, else
+by its reason and torch's `Developer debug context` line.
 torch's `GBnnnn` IDs name the cause; this skill's `SKB-N` IDs name the fix (§3).
 
 In-process, when you cannot set environment variables:
