@@ -158,7 +158,8 @@ call was pure overhead. See SKB-5.
 ### SKB-5 — Accept the break
 
 **Symptom.** `Attempted to inline function marked as skipped`, plus
-*"Dynamo developers have intentionally marked that the function…"*.
+*"Dynamo developers have intentionally marked that the function…"*, or
+``Skip calling `torch.compiler.disable()`d function`` at a helper you disabled.
 
 One expected break at one known call site, resuming immediately after, is a fine
 outcome. A break at a boundary where the code was already running eagerly costs
@@ -180,8 +181,9 @@ release fixes it for you. Only after measuring that the break is free.
 
 ### SKB-6 — Hoist host–device syncs out of per-block code
 
-**Symptom.** Kernel time looks fine; wall clock does not. Long blocking gaps in a
-profile at `.item()`, `.cpu()`, `.tolist()`, `bool(tensor)`, or `nonzero`.
+**Symptom.** A graph break, `Unsupported Tensor.item() call with capture_scalar_outputs=False`
+(torch 2.6: `Tensor.item`). Or kernel time looks fine and wall clock does not: long blocking
+gaps in a profile at `.item()`, `.cpu()`, `.tolist()`, `bool(tensor)`, or `nonzero`.
 
 **Mechanism.** These are data-dependent syncs: they drain the entire queued
 device stream. Measured on one workload: a single `all_reduce(...).item()` in a
@@ -191,7 +193,8 @@ such a call once per transformer block instead of once per step multiplies it.
 
 **Fix.** Compute the layer-invariant plan **once per step** and thread the result
 through the blocks. Accumulate metrics as tensors and sync at most once per
-logging interval, never per block.
+logging interval, never per block. If the scalar must stay inside the compiled code,
+`torch._dynamo.config.capture_scalar_outputs = True` removes the break, not the sync.
 
 ---
 
@@ -274,7 +277,7 @@ for args in sample_inputs:                                           # several d
 glue compiled in, took a per-block break worth 236 ms/step down to 65.1 ms/step (3.6×).
 
 *Checked against the torch 2.15 `torch.library` and `allow_in_graph` docs, and run
-on CPU (torch 2.14.1) with a scipy stand-in kernel, 2026-12-16.*
+on CPU (torch 2.14.1 and 2.15.0) with a scipy stand-in kernel, 2026-12-16.*
 
 ---
 

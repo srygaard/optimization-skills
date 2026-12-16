@@ -60,7 +60,7 @@ class Hint(NamedTuple):
     gb_ids: tuple[str, ...] = ()           # torch graph-break IDs, matched before the pattern
 
 
-# Graph-break IDs checked against torch 2.14's graph_break_registry.json.
+# Graph-break IDs checked against torch 2.15's graph_break_registry.json.
 # Patterns cover torch 2.6 wording too, which has no IDs.
 FIX_HINTS = [
     Hint(r"returned non-Tensor", "SKB-1 (cache the device/capability query in __init__)", ("GB0208",)),

@@ -92,15 +92,9 @@ TORCH_LOGS="graph_breaks" ... 2> run.err && python3 scripts/log_triage.py run.er
 grep -c 'Graph break in user code at' run.err
 ```
 
-| reason string | fix |
-|---|---|
-| `torch.* op returned non-Tensor bool` | SKB-1 |
-| `Dynamic shape operator` (`aten.nonzero.default`) | SKB-2 |
-| `Data-dependent branching` | SKB-3 |
-| `call_id with args (NestedUserFunctionVariable(),)` | SKB-4 |
-| `Attempted to inline function marked as skipped`, ``Skip calling `torch.compiler.disable()`d function`` | SKB-5, usually correct as-is |
-| `no traceable __call__`, or a traceback ending in a third-party kernel | SKB-7, wrap it as a custom op |
-| `assert_size_stride` on an extern op | SKB-7, fix the fake kernel |
+`log_triage.py` names the fix (SKB-N) for each break it recognizes. The
+[catalogue](references/graph-breaks.md#3-the-catalogue) maps every reason string
+and torch ID to its fix.
 
 **Break count is a bad target.** Rank breaks by what they fragment: one inside the
 repeated block is worth ten at an already-eager library boundary, and an external
@@ -251,12 +245,16 @@ larger one. Re-measure on yours.
 two import torch and run inside your training process.
 
 ```bash
-python3 scripts/log_triage.py run.err            # breaks by reason, recompiles by guard,
-                                                 # limit hits, burst timing, a verdict
+python3 scripts/log_triage.py run.err            # breaks by torch ID or reason, each with its
+                                                 # fix; recompiles by guard, limit hits, bursts
+python3 scripts/log_triage.py run.err --json     # the same as JSON; --by-site ranks break sites
 python3 scripts/trace_summary.py /trace/dir      # phase table, IR blowup, guards, restarts,
                                                  # top Triton kernels, a verdict
 python3 scripts/compile_watch.py --selftest      # imports torch; also a known-good fixture
 ```
+
+`log_triage.py` reads TORCH_LOGS output from torch 2.6 to 2.15; older logs are not
+supported.
 
 `compile_watch.py` also exposes `CompileWatch()` for in-process **per-step**
 compile-phase deltas — cumulative totals stop being informative by the sixth

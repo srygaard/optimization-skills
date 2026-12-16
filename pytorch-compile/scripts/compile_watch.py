@@ -218,7 +218,7 @@ def selftest():
 
 
 def main():
-    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap = argparse.ArgumentParser(description=(__doc__ or "").partition("\n")[0])
     ap.add_argument("--selftest", action="store_true",
                     help="run a small repro that produces breaks and recompiles")
     args = ap.parse_args()
