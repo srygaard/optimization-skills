@@ -105,7 +105,8 @@ unsafe, reach for `torch.cond`. Do that second, not first.
 ### SKB-4 — Give callables a stable identity, or stop tracing into the caller
 
 **Symptom.** `Graph Break Reason: call_id with args (NestedUserFunctionVariable(),)`
-inside `inspect.py`, reached from a library function you called.
+(torch 2.10: `id() with unsupported args`) inside `inspect.py`, reached from a
+library function you called.
 
 **Mechanism.** The library runs reflection — `inspect.signature(fn)`, which calls
 `inspect.unwrap`, which calls `id(f)` — on a callable you passed. A **fresh nested
@@ -126,8 +127,8 @@ def build(self, idx_a, idx_b):
     return library_fn(functools.partial(_mask_mod, idx_a, idx_b), ...)
 ```
 
-**Step 1 is often not enough** — record this honestly, it saves the next person a
-day. The reflection then trips on the *type* of the partial instead:
+Step 1 may not be enough: the reflection then breaks on the *type* of the partial
+instead (torch 2.10: `Unsupported hasattr call`):
 
 ```
 Graph break in user code at .../inspect.py:328
@@ -136,20 +137,24 @@ Graph Break Reason: hasattr UserDefinedClassVariable __get__
 
 …now failing in `_signature_from_callable` → `_signature_is_builtin` →
 `ismethoddescriptor` → `hasattr(type(obj), "__get__")`. The library's reflection
-is not traceable for *any* callable shape. Chasing the next one is diminishing
-returns.
+is not traceable for *any* callable shape there. In a minimal repro torch 2.10
+broke on the partial and 2.14 and 2.15 traced it, so try step 1 and recount.
 
 ```python
 # step 2 — make the whole wrapper an opaque eager boundary
-@torch.compiler.disable
-def build(self, idx_a, idx_b):
+@torch.compiler.disable          # keep the default recursive=True: with recursive=False
+def build(self, idx_a, idx_b):   # Dynamo traces library_fn and the breaks come back
     return library_fn(...)
 ```
 
 **Verify.** The N messy library-internal breaks collapse to exactly 1, at your
-call site, with reason `Attempted to inline function marked as skipped`.
+call site, with reason ``Skip calling `torch.compiler.disable()`d function``
+(torch 2.6: `call torch._dynamo.disable() wrapped function`).
 
 **Cost.** Measured: none; throughput slightly improved ([graph-breaks.md §4](graph-breaks.md#4-decide-whether-to-fix)).
+
+Checked against the torch 2.15 `torch.compiler.disable` docs and on torch 2.6, 2.10,
+2.14 and 2.15, 2026-12-16.
 
 ---
 

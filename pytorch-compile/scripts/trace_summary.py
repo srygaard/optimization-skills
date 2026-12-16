@@ -19,12 +19,15 @@ import argparse
 import gzip
 import io
 import json
+import logging
 import re
 import sys
 from collections import defaultdict
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 BOOKKEEPING = {
     "rank", "frame_id", "frame_compile_id", "attempt", "compile_id",
@@ -74,8 +77,8 @@ def read_lines(path: Path) -> list[str]:
         data = path.read_bytes()
         if data[:2] == b"\x1f\x8b":
             data = gzip.decompress(data)
-    except Exception as exc:
-        print(f"[warn] could not read {path}: {exc}", file=sys.stderr)
+    except Exception:
+        logger.exception(f"could not read {path}")
         return []
     stream = io.TextIOWrapper(io.BytesIO(data), encoding="utf-8", errors="replace")
     return [line.rstrip("\n") for line in stream]
@@ -146,6 +149,7 @@ def record_body(meta: dict, kind: str, payload: str | None) -> Any:
         try:
             return json.loads(payload)
         except Exception:
+            logger.exception(f"unparseable {kind} payload; using the inline value")
             return inline if isinstance(inline, (dict, list)) else None
     return inline if isinstance(inline, (dict, list)) else None
 
@@ -181,7 +185,7 @@ class Trace:
                     self.phases[name][0] += (float(event["ts"]) - start) / 1e6
                     self.phases[name][1] += 1
         except Exception:
-            return
+            logger.exception(f"skipped malformed chromium event {event.get('name')!r}")
 
     def add_metrics(self, cid: str, body: Any) -> None:
         if not isinstance(body, dict):
@@ -198,11 +202,12 @@ class Trace:
         for name, micros in kernel_times.items():
             try:
                 seconds = float(micros) / 1e6
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 continue
             self.kernels[name] = self.kernels.get(name, 0.0) + seconds
 
     def ingest(self, path: Path) -> None:
+        warned_attempt = False
         for meta, payload in parse_records(read_lines(path)):
             self.records += 1
             kind = kind_of(meta)
@@ -212,7 +217,12 @@ class Trace:
             if meta.get("frame_compile_id") is not None:
                 self.compile_ids.add(cid)
             if meta.get("attempt"):
-                self.attempts = max(self.attempts, int(meta["attempt"]) + 1)
+                try:
+                    self.attempts = max(self.attempts, int(meta["attempt"]) + 1)
+                except (TypeError, ValueError):
+                    if not warned_attempt:
+                        logger.warning(f"non-integer attempt {meta['attempt']!r} in {path}; skipped")
+                        warned_attempt = True
 
             if kind in ("compilation_metrics", "bwd_compilation_metrics"):
                 self.add_metrics(cid, record_body(meta, kind, payload))
@@ -414,12 +424,13 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = parse_args()
+    logging.basicConfig(format="[%(levelname)s] %(message)s", stream=sys.stderr)
 
     paths = []
     for target in args.trace:
         found = find_trace_files(target, args.rank)
         if not found:
-            print(f"[warn] no trace files under {target}", file=sys.stderr)
+            logger.warning(f"no trace files under {target}")
         paths.extend(found)
     if not paths:
         print("No trace files found. Did you set TORCH_TRACE=/abs/dir?")
@@ -433,7 +444,7 @@ def main() -> int:
         try:
             trace.replace_phases(read_tlparse_events(args.tlparse))
         except ValueError as error:
-            print(f"[warn] {error}; using the trace's own phases", file=sys.stderr)
+            logger.warning(f"{error}; using the trace's own phases")
 
     if args.json:
         print(json.dumps(

@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import gzip
 import json
+import logging
 import re
 import sys
 import zlib
@@ -31,6 +32,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import NamedTuple
 
+logger = logging.getLogger(__name__)
 
 # The reason label after the anchor: "Reason:" in torch 2.6, "Graph Break Reason:" in 2.10 and later.
 RE_BREAK_REASON = re.compile(r"(?:Graph Break )?Reason:\s*(.*)")
@@ -67,7 +69,7 @@ FIX_HINTS = [
     Hint(r"nonzero|Dynamic shape operator", "SKB-2 (dense mask + torch.where)", ("GB0036", "GB0037")),
     Hint(r"Data-dependent (branching|jump)", "SKB-3 (delete the compute-skipping branch)", ("GB0035", "GB0170")),
     Hint(r"NestedUserFunctionVariable|call_id", "SKB-4 (stable callable identity)", ("GB0141", "GB0176", "GB0191")),
-    Hint(r"UserDefinedClassVariable __get__", "SKB-4 step 2 (@torch.compiler.disable)"),
+    Hint(r"UserDefinedClassVariable,? __get__", "SKB-4 step 2 (@torch.compiler.disable)"),  # GB0150 is any hasattr
     Hint(
         r"marked as skipped|disable\(\)`?d function|disable\(\) wrapped function",
         "SKB-5 (usually correct as-is)",
@@ -149,8 +151,8 @@ def read_lines(path: Path) -> list[str]:
             data = path.read_bytes()
         if data[:2] == b"\x1f\x8b":
             data = gzip.decompress(data)
-    except (OSError, EOFError, zlib.error) as exc:  # unreadable, permissions, bad or truncated gzip
-        print(f"[warn] could not read {path}: {exc}", file=sys.stderr)
+    except (OSError, EOFError, zlib.error):  # unreadable, permissions, bad or truncated gzip
+        logger.exception(f"could not read {path}")
         return []
     return data.decode("utf-8", errors="replace").splitlines()
 
@@ -162,6 +164,7 @@ class GraphBreak:
     site: str             # "model.py:42"
     gb_id: str | None     # torch's graph-break ID, "GB4818"; None before torch 2.10
     reason: str
+    detail: str = ""      # the record's Explanation and Hint lines (torch 2.10+), for picking a fix
 
     @property
     def key(self) -> str:
@@ -192,10 +195,16 @@ def text_reason(record: list[str], anchor_end: int) -> str | None:
 def parse_break(record: list[str], anchor: re.Match[str]) -> GraphBreak:
     """The GraphBreak in a record: its anchor line and the lines up to the next break."""
     id_match = RE_BREAK_GB_ID.search("\n".join(record))
+    detail_lines = [
+        message(line)
+        for line in record[1:]
+        if message(line).startswith(("Explanation:", "Hint:"))
+    ]
     return GraphBreak(
         site=f"{Path(anchor.group(1)).name}:{anchor.group(2)}",
         gb_id=f"GB{id_match.group(1)}" if id_match else None,
         reason=text_reason(record, anchor.end()) or "(reason not captured)",
+        detail=" ".join(detail_lines),
     )
 
 
@@ -404,7 +413,7 @@ def parse(paths: list[Path]) -> Report:
 
 def emit(report: Report, show_breaks: bool, show_recompiles: bool, by_site: bool) -> None:
     if report.unparsed_lines:
-        print(f"[warn] {report.unparsed_lines} line(s) could not be parsed; counts may be low.", file=sys.stderr)
+        logger.warning(f"{report.unparsed_lines} line(s) could not be parsed; counts may be low.")
 
     if not report.saw_any_anchor:
         print("== No Dynamo log lines found")
@@ -432,7 +441,7 @@ def emit(report: Report, show_breaks: bool, show_recompiles: bool, by_site: bool
             label = norm_reason(example.reason)
             gb_id = f" {example.gb_id}" if example.gb_id else ""
             print(f"  {count:5d}  {label[:66]:<66}  {shown}{gb_id}")
-            hint = find_hint(FIX_HINTS, example.reason, example.gb_id)
+            hint = find_hint(FIX_HINTS, f"{example.reason} {example.detail}", example.gb_id)
             if hint and hint not in hints:
                 hints.append(hint)
         for hint in hints:
@@ -545,6 +554,7 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = parse_args()
+    logging.basicConfig(format="[%(levelname)s] %(message)s", stream=sys.stderr)
     report = parse(args.logfile)
 
     if args.json:

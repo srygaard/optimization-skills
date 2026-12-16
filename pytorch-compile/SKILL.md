@@ -20,7 +20,7 @@ description: >-
   fused=True, foreach, fused Adam / AdamW / SGD, compiling optimizer.step, LR
   scheduler recompiles.
 metadata:
-  version: 2.0.1
+  version: 2.1.0
 ---
 
 # torch.compile diagnostics
