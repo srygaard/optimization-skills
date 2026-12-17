@@ -141,8 +141,8 @@ Graph Break Reason: hasattr UserDefinedClassVariable __get__
 
 ```python
 # step 2 — make the whole wrapper an opaque eager boundary
-@torch.compiler.disable          # keep the default recursive=True: with recursive=False
-def build(self, idx_a, idx_b):   # Dynamo traces library_fn and the breaks come back
+@torch.compiler.disable
+def build(self, idx_a, idx_b):
     return library_fn(...)
 ```
 
@@ -453,8 +453,7 @@ Dynamo frame-compile time that was traced and thrown away. Also shrank `ir_count
 an embedding scale) makes this free. A per-step value (a sampled timestep) makes
 it a bad trade.
 
-**Runtime.** Step time −2.1% to −3.9%, the larger cut at the larger size. Peak
-memory unchanged.
+**Runtime.** Step time −2.1% to −3.9%, the larger cut at the larger size.
 
 **Do not over-generalize this one.** It bought −18% and −34% compile at one
 problem size and **exactly zero** at a 2.1× larger one: `async_compile.wait` as a
