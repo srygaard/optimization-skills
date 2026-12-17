@@ -105,7 +105,8 @@ unsafe, reach for `torch.cond`. Do that second, not first.
 ### SKB-4 — Give callables a stable identity, or stop tracing into the caller
 
 **Symptom.** `Graph Break Reason: call_id with args (NestedUserFunctionVariable(),)`
-inside `inspect.py`, reached from a library function you called.
+(torch 2.10: `id() with unsupported args`) inside `inspect.py`, reached from a
+library function you called.
 
 **Mechanism.** The library runs reflection — `inspect.signature(fn)`, which calls
 `inspect.unwrap`, which calls `id(f)` — on a callable you passed. A **fresh nested
@@ -126,8 +127,8 @@ def build(self, idx_a, idx_b):
     return library_fn(functools.partial(_mask_mod, idx_a, idx_b), ...)
 ```
 
-**Step 1 is often not enough** — record this honestly, it saves the next person a
-day. The reflection then trips on the *type* of the partial instead:
+Step 1 may not be enough: the reflection then breaks on the *type* of the partial
+instead (torch 2.10: `Unsupported hasattr call`):
 
 ```
 Graph break in user code at .../inspect.py:328
@@ -135,9 +136,8 @@ Graph Break Reason: hasattr UserDefinedClassVariable __get__
 ```
 
 …now failing in `_signature_from_callable` → `_signature_is_builtin` →
-`ismethoddescriptor` → `hasattr(type(obj), "__get__")`. The library's reflection
-is not traceable for *any* callable shape. Chasing the next one is diminishing
-returns.
+`ismethoddescriptor` → `hasattr(type(obj), "__get__")`. In a minimal repro torch
+2.10 broke on the partial and 2.14 and 2.15 traced it, so try step 1 and recount.
 
 ```python
 # step 2 — make the whole wrapper an opaque eager boundary
@@ -147,11 +147,13 @@ def build(self, idx_a, idx_b):
 ```
 
 **Verify.** The N messy library-internal breaks collapse to exactly 1, at your
-call site, with reason `Attempted to inline function marked as skipped`.
+call site, with reason ``Skip calling `torch.compiler.disable()`d function``
+(torch 2.6: `call torch._dynamo.disable() wrapped function`).
 
-**Cost.** Measured: **none, and slightly negative** — throughput *improved*. The
-wrapper was running eagerly either way; Dynamo's failed trace attempt on every
-call was pure overhead. See SKB-5.
+**Cost.** Measured: none; throughput slightly improved ([graph-breaks.md §4](graph-breaks.md#4-decide-whether-to-fix)).
+
+Checked against the torch 2.15 `torch.compiler.disable` docs and on torch 2.6, 2.10,
+2.14 and 2.15, 2026-12-16.
 
 ---
 
@@ -162,20 +164,11 @@ call was pure overhead. See SKB-5.
 ``Skip calling `torch.compiler.disable()`d function`` at a helper you disabled.
 
 One expected break at one known call site, resuming immediately after, is a fine
-outcome. A break at a boundary where the code was already running eagerly costs
-approximately nothing.
+outcome when the code there already ran eagerly. Measurements and how to rank
+breaks: [graph-breaks.md §4](graph-breaks.md#4-decide-whether-to-fix).
 
-**Measured:** the presence or absence of one such break did not move steady-state
-throughput beyond run-to-run variance in three matched pairs. Removing the *trace
-attempt* was slightly faster than leaving Dynamo to fail at it repeatedly.
-
-**Decide by measurement, not by break count.** A log with 16 breaks that all sit
-at one already-eager library boundary is healthier than a log with 3 breaks
-splitting your transformer block into 4 fragments.
-
-**Corollary — the deliberate non-fix.** When the break is an upstream limitation
-rather than your bug, consider leaving the workaround *off* so a future PyTorch
-release fixes it for you. Only after measuring that the break is free.
+If the break comes from a PyTorch limitation rather than your code and measured
+free, leave it without a workaround: a later PyTorch release may remove it.
 
 ---
 
@@ -376,7 +369,8 @@ latency; do not rewrite your input pipeline solely to remove a burst you pay onc
 **Error.**
 ```
 RuntimeError: Error: accessing tensor output of CUDAGraphs that has been
-overwritten by a subsequent run.
+overwritten by a subsequent run. ... clone the tensor outside of torch.compile()
+or call torch.compiler.cudagraph_mark_step_begin() before each model invocation.
 ```
 
 **Mechanism.** CUDA graphs reuse output buffers across replays. Anything you keep
@@ -459,9 +453,13 @@ Dynamo frame-compile time that was traced and thrown away. Also shrank `ir_count
 an embedding scale) makes this free. A per-step value (a sampled timestep) makes
 it a bad trade.
 
+**Runtime.** Step time −2.1% to −3.9%, the larger cut at the larger size.
+
 **Do not over-generalize this one.** It bought −18% and −34% compile at one
-problem size and **exactly zero** at a larger one, where the cost had moved into
-Triton kernel compilation, which no Dynamo flag reaches.
+problem size and **exactly zero** at a 2.1× larger one: `async_compile.wait` as a
+share of `code_gen` went from 33% to 91%, so the cost had moved into Triton kernel
+compilation, which no Dynamo or Inductor flag reaches. Re-measure at the size you
+actually run; a projection from a smaller shape is not evidence.
 
 ---
 

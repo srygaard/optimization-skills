@@ -19,7 +19,8 @@ Output is on **stderr**. `TORCH_LOGS=recompiles` alone shows **zero** breaks eve
 when there are dozens — they are separate log channels.
 
 From torch 2.10, most breaks carry a stable ID in their docs URL (`…/gb/gb4818.html`).
-`log_triage.py` groups breaks and picks fixes by that ID, else by the reason text.
+`log_triage.py` groups breaks by that ID and picks each break's fix by its ID, else
+by its reason and torch's `Developer debug context` line.
 torch's `GBnnnn` IDs name the cause; this skill's `SKB-N` IDs name the fix (§3).
 
 In-process, when you cannot set environment variables:
@@ -72,7 +73,7 @@ A good fix removes the targeted lines **and no others**. Two traps:
 | `Dynamic shape operator` on `aten.nonzero.default` | GB0036, GB0037 | boolean-mask fancy-index **scatter** — lowers to `nonzero` regardless of the values | [SKB-2](fix-patterns.md#skb-2--replace-boolean-mask-scatter-with-a-dense-mask--torchwhere) |
 | `Data-dependent branching` (+ the *"fundamental … use `torch.cond`"* hint) | GB0170, GB0035 | `if some_tensor.any():` | [SKB-3](fix-patterns.md#skb-3--delete-data-dependent-branches-that-only-skip-compute) |
 | `call_id with args (NestedUserFunctionVariable(),)` in `inspect.py` | GB0141, GB0176, GB0191 | a library calls `inspect.signature`/`id()` on a fresh nested closure | [SKB-4](fix-patterns.md#skb-4--give-callables-a-stable-identity-or-stop-tracing-into-the-caller) |
-| `hasattr UserDefinedClassVariable __get__` in `inspect.py` | — | the same reflection, now tripping on a `functools.partial`'s *type* | SKB-4, step 2 |
+| `hasattr UserDefinedClassVariable __get__` in `inspect.py` (torch 2.10+: `Unsupported hasattr call`, `__get__` in its Hint) | GB0150, shared by every unsupported `hasattr` | the same reflection, now breaking on a `functools.partial`'s *type* | SKB-4, step 2 |
 | `Attempted to inline function marked as skipped`, ``Skip calling `torch.compiler.disable()`d function`` | GB0007–GB0009, GB0098 | `@torch.compiler.disable`, or Dynamo's skip list | [SKB-5](fix-patterns.md#skb-5--accept-the-break) — usually correct |
 | `Unsupported Tensor.item() call with capture_scalar_outputs=False` (torch 2.6: `Tensor.item`); in a profile, long blocking gaps at `.item()` / `.cpu()` / `bool(t)` | GB0124 | host–device sync draining the queued stream | [SKB-6](fix-patterns.md#skb-6--hoist-hostdevice-syncs-out-of-per-block-code) |
 | `call to a callable object with no traceable __call__`, or a traceback ending inside a third-party package | GB4818 | an external kernel or C extension Dynamo cannot trace | [SKB-7](fix-patterns.md#skb-7--wrap-an-external-kernel-as-a-custom-op-opaque-and-in-graph) |
@@ -84,12 +85,11 @@ A good fix removes the targeted lines **and no others**. Two traps:
 
 **Not every break is worth removing, and break count is a bad target.**
 
-A break at a boundary where the code was *already running eagerly* costs
-approximately nothing. Measured on one workload: replacing 11 messy
-library-internal breaks with 1 clean break at the call site made throughput
-slightly **better** (84.4–84.7 vs 90.7–99.3 ms/step) — because Dynamo's repeated
-failed attempt to trace into the library was pure wasted overhead. The work
-itself ran eagerly either way.
+A break where the code already runs eagerly costs about nothing; Dynamo failing
+to trace past it, again on every call, can cost more than the break. Measured on
+one workload: collapsing 11 library-internal breaks into 1 at the call site made
+a 90.7 ms step about 7% faster, and in three matched pairs one such break,
+present or absent, stayed within run-to-run variance.
 
 Rank breaks by what they fragment, not by how many there are:
 

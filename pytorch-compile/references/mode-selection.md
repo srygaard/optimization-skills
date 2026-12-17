@@ -32,20 +32,13 @@ time**:
 
 ```python
 torch._inductor.config.coordinate_descent_tuning = False   # DOES NOTHING
-model.compile(mode="max-autotune")                         # preset wins
+model.compile(mode="max-autotune")                         # preset overrides it
 ```
 
-Expand the preset and pass it explicitly:
-
-```python
-opts = torch._inductor.list_mode_options(mode)   # dict for the preset
-opts["coordinate_descent_tuning"] = False
-model.compile(options=opts)                      # options=, NOT mode=
-```
-
-`mode=` and `options=` are mutually exclusive. This is why "I disabled it and
-nothing changed" is such a common report — confirm the phase actually disappeared
-from the trace, not just that you set the attribute.
+Expand the preset with `torch._inductor.list_mode_options(mode)`, edit it, and pass
+it as `options=` instead of `mode=` (the two cannot be combined); code in
+[CT-4](fix-patterns.md#ct-4--coordinate_descent_tuning--false-via-the-mode-preset).
+Then confirm the phase is gone from the trace, not just that the attribute is set.
 
 ---
 
@@ -62,25 +55,10 @@ Full 2×2 on one workload at one problem size, `max-autotune-no-cudagraphs`. `cd
 | off | **on** | **252,044 ms** | 199.5 | 14.25 |
 
 Together **−62.2% compile**, better than independence would predict. Both edges
-reproduced.
-
-| lever | compile | runtime | memory | risk |
-|---|---|---|---|---|
-| `coordinate_descent_tuning=False` ([CT-4](fix-patterns.md#ct-4--coordinate_descent_tuning--false-via-the-mode-preset)) | −43% / −54% at a short shape, −24% at a long one; also −190 s off *warm* step 1 | +0.75–0.9% step time | +0.62 GiB peak | none structural — it selects kernels with smaller working sets |
-| `specialize_float=True` ([CT-3](fix-patterns.md#ct-3--specialize_float--true)) | −18% / −34% at a short shape, **zero** at a long one | −2.1% to −3.9% step time (a *win*) | none | a recompile when the float's **value** changes |
-
-### The lever that stopped working
-
-`specialize_float` bought a large compile win at one problem size and **exactly
-zero** at a 2.1× larger one. The reason is visible in the trace:
-`async_compile.wait` as a share of `code_gen` went from 33% to 91%. At the larger
-size the cost had moved into Triton kernel compilation, and **no Dynamo or
-Inductor config flag reaches that.**
-
-Meanwhile its *runtime* win got larger at the bigger size (−3.9% vs −2.1%).
-
-**Always re-measure a lever at the size you actually run.** A projection from a
-smaller shape is not evidence.
+reproduced. Each lever alone, at other sizes, with its cost and risk:
+[CT-4](fix-patterns.md#ct-4--coordinate_descent_tuning--false-via-the-mode-preset)
+and [CT-3](fix-patterns.md#ct-3--specialize_float--true), which stops paying off at
+larger sizes.
 
 ---
 
@@ -90,15 +68,9 @@ Two distinct failure modes, both worth recognizing on sight.
 
 ### Output buffers get reused across replays
 
-```
-RuntimeError: Error: accessing tensor output of CUDAGraphs that has been
-overwritten by a subsequent run. ... clone the tensor outside of torch.compile()
-or call torch.compiler.cudagraph_mark_step_begin() before each model invocation.
-```
-
-Anything you retain past the step that produced it must be a real copy. The trap
-is that `.float()`, `.reshape()`, `.detach()` and `.to(dtype)` return **views**
-when they change nothing. See [RC-6](fix-patterns.md#rc-6--clone-anything-you-retain-across-steps-under-cuda-graphs).
+`accessing tensor output of CUDAGraphs that has been overwritten by a subsequent
+run`: something kept past its step is a view of a reused buffer. Error, trap and
+fix: [RC-6](fix-patterns.md#rc-6--clone-anything-you-retain-across-steps-under-cuda-graphs).
 
 ### Capture cost scales with the shape stream
 
@@ -137,18 +109,9 @@ shape-to-shape work.
 
 ## 6. Regional compilation
 
-Compile the repeated block instead of the whole model. See
-[CT-5](fix-patterns.md#ct-5--regional-compilation-via-modulecompile) for the code
-and the `state_dict` hazard.
-
-**Measured on one workload:** recompiling frames per shape transition 6 → 1, graph
-breaks → 0, first compile ~245–445 s → ~178 s, per-shape recompile ~200–260 s → ~127 s.
-
-**And it was reverted.** A consistent ~13–17% relative steady-state throughput
-loss across three independently compiled runs with non-overlapping ranges,
-attributed to lost cross-block fusion.
-
-> Recompiling is one-time; the throughput loss is forever.
+Compile the repeated block instead of the whole model. It trades compile time for
+steady-state throughput: [CT-5](fix-patterns.md#ct-5--regional-compilation-via-modulecompile)
+has the code, the `state_dict` hazard and the measurements on both axes.
 
 Adopt it when compile time is the binding constraint (short jobs, many shapes,
 interactive iteration) and you have measured the throughput cost on your model.
