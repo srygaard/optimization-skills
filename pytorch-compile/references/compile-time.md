@@ -64,6 +64,9 @@ the table.** Low means you are IR-bound and config levers can help. High means
 Triton kernel compilation dominates, and nothing in `torch._dynamo.config` or
 `torch._inductor.config` reaches it.
 
+**Tracing-bound on torch ≥ 2.16:** A/B `torch._dynamo.config.use_cpp_fake_tensor = True`
+(experimental; code that enters `FakeTensorMode()` itself then raises).
+
 ---
 
 ## 3. Restarts: work traced and thrown away
@@ -224,6 +227,8 @@ state is unchanged either way — warmth buys compile time only.
   pipeline startup can be 17% of it. Subtract that before comparing.
 - **Budget for size.** Blobs ran 97 MB – 708 MB: shared-FS quota, and a load cost
   on every rank.
+
+**Torch ≥ 2.16:** `torch.compiler.precompile` (prototype) also saves autotuning results.
 
 ---
 
