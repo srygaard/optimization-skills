@@ -12,7 +12,7 @@ description: >-
   chrome://tracing; when attributing GPU time under torch.compile; or when a
   fix that looked large in a trace didn't move throughput.
 metadata:
-  version: 1.0.0
+  version: 1.0.1
 ---
 
 # PyTorch profiler: where to spend optimization effort
@@ -54,6 +54,7 @@ a rare stall. Prefix the variable with your project's name, since a bare `PROFIL
 from __future__ import annotations
 
 import contextlib
+import logging
 import os
 import socket
 import time
@@ -63,6 +64,8 @@ from pathlib import Path
 import torch.distributed as dist
 from torch import nn
 from torch.profiler import ProfilerActivity, profile, record_function, schedule
+
+logger = logging.getLogger(__name__)
 
 
 class StepProfiler:
@@ -76,6 +79,7 @@ class StepProfiler:
         out_dir: str | Path = "traces",  # trace directory, fresh per run
     ) -> None:
         self.trace_path: Path | None = None  # set when the window is written; stays None on an unprofiled rank
+        self.capture_done = False
         self.out_dir = Path(out_dir)
         self.worker_name = worker_name or f"{socket.gethostname()}_{os.getpid()}"
         self._prof_ctx: profile | contextlib.nullcontext[None] = contextlib.nullcontext()
@@ -102,13 +106,22 @@ class StepProfiler:
         return self
 
     def __exit__(self, *args: object) -> None:
-        if isinstance(self._prof_ctx, profile) and not self.trace_path:
+        if isinstance(self._prof_ctx, profile) and not self.capture_done:
             warnings.warn("profiler window didn't close: drop the last ProfilerStep")
         self._prof_ctx.__exit__(*args)  # an exit inside the window still writes the steps it caught
 
-    def _write(self, prof: profile) -> None:  # tensorboard_trace_handler's naming, but it returns no path
-        self.trace_path = self.out_dir / f"{self.worker_name}.{time.time_ns()}.pt.trace.json"  # .gz costs seconds
-        prof.export_chrome_trace(str(self.trace_path))
+    def _write(self, prof: profile) -> None:
+        trace_path = self.out_dir / f"{self.worker_name}.{time.time_ns()}.pt.trace.json"  # .gz takes seconds to compress
+        self.capture_done = True
+        try:
+            prof.export_chrome_trace(str(trace_path))
+            if not trace_path.is_file():
+                logger.warning(f"profiler trace not written to {trace_path}")
+                return
+            self.trace_path = trace_path
+        except (RuntimeError, OSError) as err:
+            logger.warning(f"profiler trace not written to {trace_path}: {err}")
+            trace_path.unlink(missing_ok=True)
 
     def step(self) -> None:  # once per optimizer step, never per micro-batch
         if isinstance(self._prof_ctx, profile):
@@ -140,7 +153,7 @@ with prof:
             optimizer.step()
             optimizer.zero_grad(set_to_none=True)
         prof.step()  # under gradient accumulation, only on the micro-batch that ends a cycle
-        if prof.trace_path and world_size == 1:
+        if prof.capture_done and world_size == 1:  # set even when the write failed
             break  # with peers, one rank leaving here would deadlock them in the next collective
 if prof.trace_path:
     print(f"profiler trace: {prof.trace_path}")
@@ -158,7 +171,7 @@ if prof.trace_path:
   them; trace every rank only to compare ranks, for a slow step (§9) or because §8's collective time reads as a
   minimum. Use a fresh directory per run, or a stale file reads as another rank.
 - **Stop after the capture.** The step that closes the window also writes the trace, far longer than a step.
-  Single-rank: break once `trace_path` is set. Multi-rank: cap at the launcher, since a rank that breaks deadlocks
+  Single-rank: break once `capture_done` is set. Multi-rank: cap at the launcher, since a rank that breaks deadlocks
   its peers — and drop the window and the next step from throughput stats, since the stall shows in the *peers'*.
 - **Step once per optimizer step,** so the schedule counts optimizer steps and each window holds whole accumulation
   cycles; stepped per micro-batch, a window can land on accumulation micro-batches only and show no all-reduce. That
@@ -383,7 +396,7 @@ until the run ends instead of stopping after one; and hand `on_trace_ready` this
 
 ```python
 def _write_if_stalled(self, prof: profile) -> None:
-    if self.trace_path:  # the write stalls its own step, which would otherwise trigger the next capture
+    if self.capture_done:  # the write stalls its own step, which would otherwise trigger the next capture
         return
     if max(self.step_times_s) >= self.stall_threshold_s:
         self._write(prof)
@@ -421,4 +434,4 @@ end, and `trace_path` holds the trace.
 - Log a line on the path under test, and read knobs from the resolved config.
 - A label missing from the trace means the code didn't run, or it ran inside compiled code (§2).
 
-*API facts checked against the torch 2.15 docs and source, and HTA against the 0.5.0 docs (2026-11).*
+*API facts checked against the torch 2.15 docs and source, and HTA against the 0.5.0 docs (2026-11); `export_chrome_trace` failure handling against the torch 2.16.0 release notes and source (2026-12).*
